@@ -1898,6 +1898,13 @@ def _sageattn_int8_fp8_nhd(qkv, dtype):
         del q, k
         o, _ = attn_false(q_int8, k_int8, v, q_scale, k_scale, tensor_layout=tensor_layout, output_dtype=dtype, attn_mask=None, return_lse=False)
         del v
+    elif _cuda_archs[0] == "sm110":
+        # ROCm gfx1100 (RDNA3): Triton-only path, mirrors the sm75 branch.
+        k.sub_(k.mean(dim=1, keepdim=True))
+        q_int8, q_scale, k_int8, k_scale = per_block_int8_triton(q, k, sm_scale=sm_scale, tensor_layout=tensor_layout)
+        del q, k
+        o, _ = attn_false(q_int8, k_int8, v, q_scale, k_scale, tensor_layout=tensor_layout, output_dtype=dtype, attn_mask=None, return_lse=False)
+        del v
     elif _cuda_archs[0] == "sm89":
         if not sageplus_sm89_available:
             pv_accum_dtype = "fp32+fp32"
