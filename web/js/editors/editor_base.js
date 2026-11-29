@@ -1,5 +1,25 @@
 import { addMiddleClickPan, captureVideoFrame, chainCallback, makeUUID, watchImageInputs } from '../utility.js';
 
+const { api } = window.comfyAPI.api;
+
+// URL for a file served by ComfyUI's /view. api.apiURL adds the /api prefix (and any
+// sub-path the UI is served under), so the request reaches the server on hosted setups too.
+function viewURL({ filename, subfolder = '', type = 'temp' }) {
+  const params = new URLSearchParams({ filename, subfolder, type, 'no-cache': Date.now() });
+  return api.apiURL(`/view?${params}`);
+}
+
+// Image source for the background stored in node.properties.imgData:
+// either embedded base64 ({ type: mime, base64 }) or an uploaded file ({ type, filename, subfolder }).
+function imgDataSrc(imgData) {
+  if (imgData.base64) return `data:${imgData.type || 'image/png'};base64,${imgData.base64}`;
+  if (imgData.filename) {
+    const type = ['input', 'output', 'temp'].includes(imgData.type) ? imgData.type : 'temp';
+    return viewURL({ filename: imgData.filename, subfolder: imgData.subfolder || '', type });
+  }
+  return null;
+}
+
 export function createEditorStylesheet(id, className) {
   let styleTag = document.head.querySelector(`#${id}`)
   if (!styleTag) {
@@ -303,28 +323,64 @@ export class BaseEditorCanvas {
     };
 
     const gen = ++this._uploadGeneration;
-    if (embed) {
-      const base64String = canvas.toDataURL('image/webp', 0.5).replace(/^data:.+?,/, '');
+    const storeEmbedded = () => {
+      let base64String;
+      try {
+        base64String = canvas.toDataURL('image/webp', 0.5).replace(/^data:.+?,/, '');
+      } catch (e) {
+        // A cross-origin image without CORS taints the canvas, so it can't be saved.
+        // Still show it in the editor; it just won't be kept with the workflow.
+        console.warn("KJNodes editor: background image can't be saved with the workflow:", e);
+        onStored();
+        return;
+      }
       if (gen !== this._uploadGeneration) return;
       this.node.properties.imgData = { type: 'image/webp', base64: base64String };
       onStored();
-    } else {
-      canvas.toBlob((blob) => {
-        if (gen !== this._uploadGeneration) return;
-        const filename = `editor_bg_${this.node.id}_${Date.now()}.webp`;
-        const formData = new FormData();
-        formData.append('image', blob, filename);
-        formData.append('type', 'temp');
-        formData.append('overwrite', 'true');
-        fetch('/upload/image', { method: 'POST', body: formData })
-          .then(r => r.json())
-          .then(result => {
-            if (gen !== this._uploadGeneration) return;
-            this.node.properties.imgData = { type: 'temp', filename: result.name };
-            onStored();
-          })
-          .catch(e => console.error("Failed to upload editor background:", e));
-      }, 'image/webp', 0.5);
+    };
+
+    if (embed) {
+      storeEmbedded();
+      return;
+    }
+
+    const uploadBlob = (blob) => {
+      if (gen !== this._uploadGeneration) return;
+      if (!blob) {
+        storeEmbedded();
+        return;
+      }
+      const filename = `editor_bg_${this.node.id}_${Date.now()}.webp`;
+      const formData = new FormData();
+      formData.append('image', blob, filename);
+      formData.append('type', 'temp');
+      formData.append('overwrite', 'true');
+      // api.fetchApi goes through the /api route and sends the frontend's auth headers,
+      // which hosted setups need; a bare fetch('/upload/image') only works on a local server.
+      api.fetchApi('/upload/image', { method: 'POST', body: formData })
+        .then(r => {
+          if (!r.ok) throw new Error(`upload failed with status ${r.status}`);
+          return r.json();
+        })
+        .then(result => {
+          if (gen !== this._uploadGeneration) return;
+          this.node.properties.imgData = { type: result.type || 'temp', filename: result.name, subfolder: result.subfolder || '' };
+          onStored();
+        })
+        .catch(e => {
+          if (gen !== this._uploadGeneration) return;
+          // Don't leave the editor blank when the upload fails: embed the image instead.
+          console.warn("KJNodes editor: background upload failed, embedding it in the workflow instead:", e);
+          storeEmbedded();
+        });
+    };
+
+    try {
+      canvas.toBlob(uploadBlob, 'image/webp', 0.5);
+    } catch (e) {
+      // Tainted canvas (cross-origin image without CORS): show it without saving it.
+      console.warn("KJNodes editor: background image can't be saved with the workflow:", e);
+      onStored();
     }
   };
 
@@ -340,6 +396,9 @@ export class BaseEditorCanvas {
     const imgData = this.node.properties.imgData;
     if (!imgData) return;
 
+    const src = imgDataSrc(imgData);
+    if (!src) return;
+
     const img = new Image();
     img.onerror = (e) => console.error("Background image failed to load:", e);
     img.onload = () => {
@@ -347,13 +406,7 @@ export class BaseEditorCanvas {
       this.bgImage = img;
       this.render();
     };
-
-    if (imgData.base64) {
-      const mimeType = imgData.type || 'image/png';
-      img.src = `data:${mimeType};base64,${imgData.base64}`;
-    } else if (imgData.filename) {
-      img.src = `/view?filename=${encodeURIComponent(imgData.filename)}&type=temp&no-cache=${Date.now()}`;
-    }
+    img.src = src;
   };
 
   // ─── Context Menu Helpers ───
@@ -538,7 +591,11 @@ export class BaseEditorCanvas {
     const _reloadBgImage = (alignToImage) => {
       const imgData = node.properties.imgData;
       if (!imgData) return;
+      const src = imgDataSrc(imgData);
+      if (!src) return;
       const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onerror = (e) => console.error("Background image failed to load:", e);
       img.onload = () => {
         if (!node.editor) return;
         if (alignToImage) {
@@ -548,11 +605,7 @@ export class BaseEditorCanvas {
         }
         node.editor.processImage(img);
       };
-      if (imgData.base64) {
-        img.src = `data:${imgData.type || 'image/png'};base64,${imgData.base64}`;
-      } else if (imgData.filename) {
-        img.src = `/view?filename=${encodeURIComponent(imgData.filename)}&type=temp&no-cache=${Date.now()}`;
-      }
+      img.src = src;
     };
 
     // Two side-by-side buttons in a single DOM widget row.
@@ -634,10 +687,13 @@ export class BaseEditorCanvas {
       if (Array.isArray(bg_image)) bg_image = bg_image[0];
       if (bg_image) {
         const img = new Image();
-        img.src = `data:image/jpeg;base64,${bg_image}`;
+        img.crossOrigin = "anonymous";
+        img.onerror = (e) => console.error("[Editor] bg_image load error:", e);
         img.onload = () => {
           if (this.editor) this.editor.processImage(img);
         };
+        // The node sends a file reference ({ filename, subfolder, type }); older versions sent base64 JPEG.
+        img.src = typeof bg_image === 'string' ? `data:image/jpeg;base64,${bg_image}` : viewURL(bg_image);
       }
     });
 

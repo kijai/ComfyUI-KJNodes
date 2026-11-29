@@ -5,8 +5,21 @@ from PIL import Image, ImageDraw, ImageFont, ImageFilter
 import numpy as np
 from ..utility.utility import pil2tensor, tensor2pil
 import folder_paths
-import base64
-from io import BytesIO
+import os
+import random
+
+def save_editor_bg_image(bg_image, filename_prefix):
+    # Saves the first frame of bg_image to the temp folder and returns a file reference
+    # for the node's UI output, the same way PreviewImage does. Sending the frame as an
+    # inline base64 string made the "executed" message too large for hosted setups that
+    # cap websocket messages, so the background never reached the editor there.
+    image = transforms.ToPILImage()(bg_image[0].permute(2, 0, 1)).convert("RGB")
+    temp_dir = folder_paths.get_temp_directory()
+    prefix = filename_prefix + "_temp_" + "".join(random.choice("abcdefghijklmnopqrstupvxyz") for _ in range(5))
+    full_output_folder, filename, counter, subfolder, _ = folder_paths.get_save_image_path(prefix, temp_dir, image.width, image.height)
+    file = f"{filename}_{counter:05}_.jpg"
+    image.save(os.path.join(full_output_folder, file), format="JPEG", quality=75)
+    return {"filename": file, "subfolder": subfolder, "type": "temp"}
 
 
 def parse_color(color):
@@ -310,17 +323,8 @@ output types:
         if bg_image is None:
             return (masks_out, json.dumps(coordinates if len(coordinates) > 1 else coordinates[0]), out_floats, single_spline_count, json.dumps(all_normalized))
         else:
-            transform = transforms.ToPILImage()
-            image = transform(bg_image[0].permute(2, 0, 1))
-            buffered = BytesIO()
-            image.save(buffered, format="JPEG", quality=75)
-
-            # Encode the image bytes to a Base64 string
-            img_bytes = buffered.getvalue()
-            img_base64 = base64.b64encode(img_bytes).decode('utf-8')
-
             return {
-                "ui": {"bg_image": [img_base64]},
+                "ui": {"bg_image": [save_editor_bg_image(bg_image, "KJ_SplineEditor")]},
                 "result": (masks_out, json.dumps(coordinates if len(coordinates) > 1 else coordinates[0]), out_floats, single_spline_count, json.dumps(all_normalized))
             }
 
@@ -1530,14 +1534,8 @@ you can clear the image from the context menu by right clicking on the canvas
         if bg_image is None:
             return (json.dumps(pos_coordinates), json.dumps(neg_coordinates), bboxes, mask_tensor, cropped_image)
         else:
-            transform = transforms.ToPILImage()
-            image = transform(bg_image[0].permute(2, 0, 1))
-            buffered = BytesIO()
-            image.save(buffered, format="JPEG", quality=75)
-            img_base64 = base64.b64encode(buffered.getvalue()).decode('utf-8')
-
             return {
-                "ui": {"bg_image": [img_base64]},
+                "ui": {"bg_image": [save_editor_bg_image(bg_image, "KJ_PointsEditor")]},
                 "result": (json.dumps(pos_coordinates), json.dumps(neg_coordinates), bboxes, mask_tensor, cropped_image)
             }
 
