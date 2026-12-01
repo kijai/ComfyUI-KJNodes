@@ -1,4 +1,5 @@
 const { app } = window.comfyAPI.app;
+const { api } = window.comfyAPI.api;
 
 // ─── General-purpose helpers shared across KJNodes JS ───
 
@@ -154,7 +155,7 @@ export function resolveSourcePreview(node, inputSlot) {
     const lastSlash = fname.lastIndexOf("/");
     if (lastSlash >= 0) { subfolder = fname.substring(0, lastSlash); fname = fname.substring(lastSlash + 1); }
     const isVideo = w.name !== "image";
-    const url = `/view?filename=${encodeURIComponent(fname)}&type=input&subfolder=${encodeURIComponent(subfolder)}`;
+    const url = api.apiURL(`/view?filename=${encodeURIComponent(fname)}&type=input&subfolder=${encodeURIComponent(subfolder)}`);
     return { url, isVideo };
   }
 

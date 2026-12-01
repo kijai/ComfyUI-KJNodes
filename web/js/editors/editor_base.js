@@ -2,15 +2,13 @@ import { addMiddleClickPan, captureVideoFrame, chainCallback, makeUUID, watchIma
 
 const { api } = window.comfyAPI.api;
 
-// URL for a file served by ComfyUI's /view. api.apiURL adds the /api prefix (and any
-// sub-path the UI is served under), so the request reaches the server on hosted setups too.
+// /view URL through api.apiURL, so it gets the /api prefix hosted setups need
 function viewURL({ filename, subfolder = '', type = 'temp' }) {
   const params = new URLSearchParams({ filename, subfolder, type, 'no-cache': Date.now() });
   return api.apiURL(`/view?${params}`);
 }
 
-// Image source for the background stored in node.properties.imgData:
-// either embedded base64 ({ type: mime, base64 }) or an uploaded file ({ type, filename, subfolder }).
+// Image source for imgData: embedded { type: mime, base64 } or uploaded { type, filename, subfolder }
 function imgDataSrc(imgData) {
   if (imgData.base64) return `data:${imgData.type || 'image/png'};base64,${imgData.base64}`;
   if (imgData.filename) {
@@ -323,31 +321,32 @@ export class BaseEditorCanvas {
     };
 
     const gen = ++this._uploadGeneration;
-    const storeEmbedded = () => {
+    // Shows the image without saving it, and clears the old imgData so it doesn't come back on reload
+    const showUnsaved = (reason, e) => {
+      if (gen !== this._uploadGeneration) return;
+      console.warn(`KJNodes editor: ${reason}, background shown but not saved:`, e);
+      this.node.properties.imgData = null;
+      onStored();
+    };
+
+    if (embed) {
       let base64String;
       try {
         base64String = canvas.toDataURL('image/webp', 0.5).replace(/^data:.+?,/, '');
       } catch (e) {
-        // A cross-origin image without CORS taints the canvas, so it can't be saved.
-        // Still show it in the editor; it just won't be kept with the workflow.
-        console.warn("KJNodes editor: background image can't be saved with the workflow:", e);
-        onStored();
+        showUnsaved("tainted canvas", e);
         return;
       }
       if (gen !== this._uploadGeneration) return;
       this.node.properties.imgData = { type: 'image/webp', base64: base64String };
       onStored();
-    };
-
-    if (embed) {
-      storeEmbedded();
       return;
     }
 
     const uploadBlob = (blob) => {
       if (gen !== this._uploadGeneration) return;
       if (!blob) {
-        storeEmbedded();
+        showUnsaved("canvas encode failed");
         return;
       }
       const filename = `editor_bg_${this.node.id}_${Date.now()}.webp`;
@@ -355,8 +354,7 @@ export class BaseEditorCanvas {
       formData.append('image', blob, filename);
       formData.append('type', 'temp');
       formData.append('overwrite', 'true');
-      // api.fetchApi goes through the /api route and sends the frontend's auth headers,
-      // which hosted setups need; a bare fetch('/upload/image') only works on a local server.
+      // api.fetchApi adds the /api prefix and auth headers hosted setups need
       api.fetchApi('/upload/image', { method: 'POST', body: formData })
         .then(r => {
           if (!r.ok) throw new Error(`upload failed with status ${r.status}`);
@@ -366,21 +364,13 @@ export class BaseEditorCanvas {
           if (gen !== this._uploadGeneration) return;
           this.node.properties.imgData = { type: result.type || 'temp', filename: result.name, subfolder: result.subfolder || '' };
           onStored();
-        })
-        .catch(e => {
-          if (gen !== this._uploadGeneration) return;
-          // Don't leave the editor blank when the upload fails: embed the image instead.
-          console.warn("KJNodes editor: background upload failed, embedding it in the workflow instead:", e);
-          storeEmbedded();
-        });
+        }, e => showUnsaved("upload failed", e));
     };
 
     try {
       canvas.toBlob(uploadBlob, 'image/webp', 0.5);
     } catch (e) {
-      // Tainted canvas (cross-origin image without CORS): show it without saving it.
-      console.warn("KJNodes editor: background image can't be saved with the workflow:", e);
-      onStored();
+      showUnsaved("tainted canvas", e);
     }
   };
 
@@ -692,7 +682,7 @@ export class BaseEditorCanvas {
         img.onload = () => {
           if (this.editor) this.editor.processImage(img);
         };
-        // The node sends a file reference ({ filename, subfolder, type }); older versions sent base64 JPEG.
+        // File reference { filename, subfolder, type }; older versions sent a base64 JPEG string
         img.src = typeof bg_image === 'string' ? `data:image/jpeg;base64,${bg_image}` : viewURL(bg_image);
       }
     });

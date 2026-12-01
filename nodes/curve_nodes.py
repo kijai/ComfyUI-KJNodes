@@ -9,10 +9,7 @@ import os
 import random
 
 def save_editor_bg_image(bg_image, filename_prefix):
-    # Saves the first frame of bg_image to the temp folder and returns a file reference
-    # for the node's UI output, the same way PreviewImage does. Sending the frame as an
-    # inline base64 string made the "executed" message too large for hosted setups that
-    # cap websocket messages, so the background never reached the editor there.
+    # Saves the first frame to temp like PreviewImage; inline base64 was too big for hosts that cap websocket messages
     image = transforms.ToPILImage()(bg_image[0].permute(2, 0, 1)).convert("RGB")
     temp_dir = folder_paths.get_temp_directory()
     prefix = filename_prefix + "_temp_" + "".join(random.choice("abcdefghijklmnopqrstupvxyz") for _ in range(5))
