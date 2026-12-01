@@ -10,8 +10,8 @@ function viewURL({ filename, subfolder = '', type = 'temp' }) {
 
 // Image source for imgData: embedded { type: mime, base64 } or uploaded { type, filename, subfolder }
 function imgDataSrc(imgData) {
-  if (imgData.base64) return `data:${imgData.type || 'image/png'};base64,${imgData.base64}`;
-  if (imgData.filename) {
+  if (imgData?.base64) return `data:${imgData.type || 'image/png'};base64,${imgData.base64}`;
+  if (imgData?.filename) {
     const type = ['input', 'output', 'temp'].includes(imgData.type) ? imgData.type : 'temp';
     return viewURL({ filename: imgData.filename, subfolder: imgData.subfolder || '', type });
   }
@@ -291,9 +291,8 @@ export class BaseEditorCanvas {
     this.onDataChanged();
   };
 
-  // resizeCanvas: if true (default), resize editor canvas to match image.
-  // If false, just store the image and update the background without resizing.
-  processImage = (img, { resize = true } = {}) => {
+  // resize: fit the editor canvas to the image. keepStored: img is the stored background, so a failed save keeps imgData.
+  processImage = (img, { resize = true, keepStored = false } = {}) => {
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d');
     let width = img.width, height = img.height;
@@ -321,11 +320,11 @@ export class BaseEditorCanvas {
     };
 
     const gen = ++this._uploadGeneration;
-    // Shows the image without saving it, and clears the old imgData so it doesn't come back on reload
+    // Shows the image without saving it, and clears a stale imgData so the old background doesn't come back on reload
     const showUnsaved = (reason, e) => {
       if (gen !== this._uploadGeneration) return;
       console.warn(`KJNodes editor: ${reason}, background shown but not saved:`, e);
-      this.node.properties.imgData = null;
+      if (!keepStored) this.node.properties.imgData = null;
       onStored();
     };
 
@@ -356,9 +355,11 @@ export class BaseEditorCanvas {
       formData.append('overwrite', 'true');
       // api.fetchApi adds the /api prefix and auth headers hosted setups need
       api.fetchApi('/upload/image', { method: 'POST', body: formData })
-        .then(r => {
-          if (!r.ok) throw new Error(`upload failed with status ${r.status}`);
-          return r.json();
+        .then(async r => {
+          if (!r.ok) throw new Error(`status ${r.status}`);
+          const result = await r.json();
+          if (!result?.name) throw new Error("no file name in response");
+          return result;
         })
         .then(result => {
           if (gen !== this._uploadGeneration) return;
@@ -383,10 +384,7 @@ export class BaseEditorCanvas {
   };
 
   refreshBackgroundImage = () => {
-    const imgData = this.node.properties.imgData;
-    if (!imgData) return;
-
-    const src = imgDataSrc(imgData);
+    const src = imgDataSrc(this.node.properties.imgData);
     if (!src) return;
 
     const img = new Image();
@@ -579,9 +577,7 @@ export class BaseEditorCanvas {
     // alignToImage: if true, resizes the node to fit the image first (old behaviour).
     //               if false, scales the image to fit the current node size (new behaviour).
     const _reloadBgImage = (alignToImage) => {
-      const imgData = node.properties.imgData;
-      if (!imgData) return;
-      const src = imgDataSrc(imgData);
+      const src = imgDataSrc(node.properties.imgData);
       if (!src) return;
       const img = new Image();
       img.crossOrigin = "anonymous";
@@ -593,7 +589,7 @@ export class BaseEditorCanvas {
           const savedSize = [node.size[0], node.size[1]];
           node.setSize([Math.min(img.width, maxDisplayDim) + 45, savedSize[1]]);
         }
-        node.editor.processImage(img);
+        node.editor.processImage(img, { keepStored: true });
       };
       img.src = src;
     };
