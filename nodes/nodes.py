@@ -3,6 +3,7 @@ import torch.nn as nn
 import numpy as np
 from PIL import Image
 import json
+import hashlib
 import re
 import os
 import time
@@ -1020,6 +1021,42 @@ The 'any_input' is required for making sure the node you want the value from exi
                 raise NameError(f"Widget not found: {node_id}.{widget_name}")
 
         return (", ".join(results).strip(", "), )
+
+
+class GetWorkflowKJ(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="GetWorkflowKJ",
+            display_name="Get Workflow KJ",
+            category="KJNodes/text",
+            description="Outputs the workflow being run as a JSON string. 'workflow' is the UI format that can be loaded back into ComfyUI, 'api prompt' the API format. Connect to Save String KJ with a .json extension to save it.",
+            inputs=[io.Combo.Input("format", options=["workflow", "api prompt"], default="workflow")],
+            outputs=[io.String.Output(display_name="json")],
+            hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo],
+        )
+
+    @classmethod
+    def fingerprint_inputs(cls, **kwargs):
+        # the cache check gets no hidden inputs, so hash the running prompt: re-runs when what executes changes, not on layout-only edits
+        try:
+            from server import PromptServer
+            from comfy_execution.utils import get_executing_context
+            prompt_id = get_executing_context().prompt_id
+            prompt = next(x[2] for x in PromptServer.instance.prompt_queue.get_current_queue_volatile()[0] if x[1] == prompt_id)
+            return hashlib.sha256(json.dumps(prompt, sort_keys=True).encode()).hexdigest()
+        except Exception:
+            return None  # plain caching
+
+    @classmethod
+    def execute(cls, format) -> io.NodeOutput:
+        if format == "api prompt":
+            data = cls.hidden.prompt
+        else:
+            data = (cls.hidden.extra_pnginfo or {}).get("workflow")
+            if data is None:
+                raise ValueError("No workflow in this prompt; it was queued without extra_pnginfo (e.g. through the API). Use the 'api prompt' format instead.")
+        return io.NodeOutput(json.dumps(data, indent=2))
 
 
 class DummyOut:
@@ -3338,6 +3375,39 @@ class PreviewLatentNoiseMask(io.ComfyNode):
             noise_mask = noise_mask[0, 0]
 
         return io.NodeOutput(noise_mask)
+
+class LatentPatchGridRemoveKJ(io.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="LatentPatchGridRemoveKJ",
+            display_name="Latent Patch Grid Remove KJ",
+            category="KJNodes/latents",
+            search_aliases=["grid", "patch grid", "checkerboard", "patch artifact", "ming"],
+            description="""Removes the fixed offset some DiTs leave at each position inside their patch_size x patch_size latent patches (seen with Ming-Image).
+After VAE decode it shows as a faint grid on flat colors: 16 px with patch_size 2 and an 8x VAE.
+The offset is estimated per image, frame and channel from the whole latent and subtracted, so detail is not blurred.
+Connect between the sampler and VAE Decode. Busy, detailed images see little change.""",
+            inputs=[
+                io.Latent.Input("samples"),
+                io.Int.Input("patch_size", default=2, min=2, max=8, tooltip="Spatial patch size of the diffusion model (2 for most DiTs)."),
+            ],
+            outputs=[
+                io.Latent.Output(),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, samples, patch_size) -> io.NodeOutput:
+        s = samples["samples"]
+        p = patch_size
+        H, W = s.shape[-2:]
+        blocks = s[..., :H // p * p, :W // p * p].unflatten(-1, (W // p, p)).unflatten(-3, (H // p, p))  # [..., H/p, p, W/p, p]
+        offset = (blocks - blocks.mean(dim=(-3, -1), keepdim=True)).mean(dim=(-4, -2))  # [..., p, p]
+        out = samples.copy()
+        out["samples"] = s - offset.repeat(*[1] * (offset.ndim - 2), -(-H // p), -(-W // p))[..., :H, :W]
+        return io.NodeOutput(out)
 
 class PlaySoundKJ(io.ComfyNode):
     """Plays audio in the browser when execution reaches this node."""

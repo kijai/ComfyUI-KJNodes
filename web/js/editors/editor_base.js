@@ -1,5 +1,23 @@
 import { addMiddleClickPan, captureVideoFrame, chainCallback, makeUUID, watchImageInputs } from '../utility.js';
 
+const { api } = window.comfyAPI.api;
+
+// /view URL through api.apiURL, so it gets the /api prefix hosted setups need
+function viewURL({ filename, subfolder = '', type = 'temp' }) {
+  const params = new URLSearchParams({ filename, subfolder, type, 'no-cache': Date.now() });
+  return api.apiURL(`/view?${params}`);
+}
+
+// Image source for imgData: embedded { type: mime, base64 } or uploaded { type, filename, subfolder }
+function imgDataSrc(imgData) {
+  if (imgData?.base64) return `data:${imgData.type || 'image/png'};base64,${imgData.base64}`;
+  if (imgData?.filename) {
+    const type = ['input', 'output', 'temp'].includes(imgData.type) ? imgData.type : 'temp';
+    return viewURL({ filename: imgData.filename, subfolder: imgData.subfolder || '', type });
+  }
+  return null;
+}
+
 export function createEditorStylesheet(id, className) {
   let styleTag = document.head.querySelector(`#${id}`)
   if (!styleTag) {
@@ -273,9 +291,8 @@ export class BaseEditorCanvas {
     this.onDataChanged();
   };
 
-  // resizeCanvas: if true (default), resize editor canvas to match image.
-  // If false, just store the image and update the background without resizing.
-  processImage = (img, { resize = true } = {}) => {
+  // resize: fit the editor canvas to the image. keepStored: img is the stored background, so a failed save keeps imgData.
+  processImage = (img, { resize = true, keepStored = false } = {}) => {
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d');
     let width = img.width, height = img.height;
@@ -303,28 +320,58 @@ export class BaseEditorCanvas {
     };
 
     const gen = ++this._uploadGeneration;
+    // Shows the image without saving it, and clears a stale imgData so the old background doesn't come back on reload
+    const showUnsaved = (reason, e) => {
+      if (gen !== this._uploadGeneration) return;
+      console.warn(`KJNodes editor: ${reason}, background shown but not saved:`, e);
+      if (!keepStored) this.node.properties.imgData = null;
+      onStored();
+    };
+
     if (embed) {
-      const base64String = canvas.toDataURL('image/webp', 0.5).replace(/^data:.+?,/, '');
+      let base64String;
+      try {
+        base64String = canvas.toDataURL('image/webp', 0.5).replace(/^data:.+?,/, '');
+      } catch (e) {
+        showUnsaved("tainted canvas", e);
+        return;
+      }
       if (gen !== this._uploadGeneration) return;
       this.node.properties.imgData = { type: 'image/webp', base64: base64String };
       onStored();
-    } else {
-      canvas.toBlob((blob) => {
-        if (gen !== this._uploadGeneration) return;
-        const filename = `editor_bg_${this.node.id}_${Date.now()}.webp`;
-        const formData = new FormData();
-        formData.append('image', blob, filename);
-        formData.append('type', 'temp');
-        formData.append('overwrite', 'true');
-        fetch('/upload/image', { method: 'POST', body: formData })
-          .then(r => r.json())
-          .then(result => {
-            if (gen !== this._uploadGeneration) return;
-            this.node.properties.imgData = { type: 'temp', filename: result.name };
-            onStored();
-          })
-          .catch(e => console.error("Failed to upload editor background:", e));
-      }, 'image/webp', 0.5);
+      return;
+    }
+
+    const uploadBlob = (blob) => {
+      if (gen !== this._uploadGeneration) return;
+      if (!blob) {
+        showUnsaved("canvas encode failed");
+        return;
+      }
+      const filename = `editor_bg_${this.node.id}_${Date.now()}.webp`;
+      const formData = new FormData();
+      formData.append('image', blob, filename);
+      formData.append('type', 'temp');
+      formData.append('overwrite', 'true');
+      // api.fetchApi adds the /api prefix and auth headers hosted setups need
+      api.fetchApi('/upload/image', { method: 'POST', body: formData })
+        .then(async r => {
+          if (!r.ok) throw new Error(`status ${r.status}`);
+          const result = await r.json();
+          if (!result?.name) throw new Error("no file name in response");
+          return result;
+        })
+        .then(result => {
+          if (gen !== this._uploadGeneration) return;
+          this.node.properties.imgData = { type: result.type || 'temp', filename: result.name, subfolder: result.subfolder || '' };
+          onStored();
+        }, e => showUnsaved("upload failed", e));
+    };
+
+    try {
+      canvas.toBlob(uploadBlob, 'image/webp', 0.5);
+    } catch (e) {
+      showUnsaved("tainted canvas", e);
     }
   };
 
@@ -337,8 +384,8 @@ export class BaseEditorCanvas {
   };
 
   refreshBackgroundImage = () => {
-    const imgData = this.node.properties.imgData;
-    if (!imgData) return;
+    const src = imgDataSrc(this.node.properties.imgData);
+    if (!src) return;
 
     const img = new Image();
     img.onerror = (e) => console.error("Background image failed to load:", e);
@@ -347,13 +394,7 @@ export class BaseEditorCanvas {
       this.bgImage = img;
       this.render();
     };
-
-    if (imgData.base64) {
-      const mimeType = imgData.type || 'image/png';
-      img.src = `data:${mimeType};base64,${imgData.base64}`;
-    } else if (imgData.filename) {
-      img.src = `/view?filename=${encodeURIComponent(imgData.filename)}&type=temp&no-cache=${Date.now()}`;
-    }
+    img.src = src;
   };
 
   // ─── Context Menu Helpers ───
@@ -453,7 +494,7 @@ export class BaseEditorCanvas {
   static setupImgDataPersistence(node) {
     chainCallback(node, "onSerialize", function (o) {
       if (this.properties.imgData && o.properties) {
-        o.properties.imgData = this.properties.imgData;
+        o.properties.imgData = JSON.parse(JSON.stringify(this.properties.imgData));   // plain copy: properties are Vue-reactive Proxies (#775)
       }
     });
     chainCallback(node, "onConfigure", function (info) {
@@ -536,9 +577,11 @@ export class BaseEditorCanvas {
     // alignToImage: if true, resizes the node to fit the image first (old behaviour).
     //               if false, scales the image to fit the current node size (new behaviour).
     const _reloadBgImage = (alignToImage) => {
-      const imgData = node.properties.imgData;
-      if (!imgData) return;
+      const src = imgDataSrc(node.properties.imgData);
+      if (!src) return;
       const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onerror = (e) => console.error("Background image failed to load:", e);
       img.onload = () => {
         if (!node.editor) return;
         if (alignToImage) {
@@ -546,13 +589,9 @@ export class BaseEditorCanvas {
           const savedSize = [node.size[0], node.size[1]];
           node.setSize([Math.min(img.width, maxDisplayDim) + 45, savedSize[1]]);
         }
-        node.editor.processImage(img);
+        node.editor.processImage(img, { keepStored: true });
       };
-      if (imgData.base64) {
-        img.src = `data:${imgData.type || 'image/png'};base64,${imgData.base64}`;
-      } else if (imgData.filename) {
-        img.src = `/view?filename=${encodeURIComponent(imgData.filename)}&type=temp&no-cache=${Date.now()}`;
-      }
+      img.src = src;
     };
 
     // Two side-by-side buttons in a single DOM widget row.
@@ -634,10 +673,13 @@ export class BaseEditorCanvas {
       if (Array.isArray(bg_image)) bg_image = bg_image[0];
       if (bg_image) {
         const img = new Image();
-        img.src = `data:image/jpeg;base64,${bg_image}`;
+        img.crossOrigin = "anonymous";
+        img.onerror = (e) => console.error("[Editor] bg_image load error:", e);
         img.onload = () => {
           if (this.editor) this.editor.processImage(img);
         };
+        // File reference { filename, subfolder, type }; older versions sent a base64 JPEG string
+        img.src = typeof bg_image === 'string' ? `data:image/jpeg;base64,${bg_image}` : viewURL(bg_image);
       }
     });
 

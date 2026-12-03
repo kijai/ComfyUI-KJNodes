@@ -9,6 +9,7 @@ import math
 import os
 import re
 import json
+import struct
 import importlib
 import hashlib
 import pathlib
@@ -35,7 +36,8 @@ from fractions import Fraction
 import node_helpers
 import folder_paths
 
-from ..utility.utility import string_to_color, normalize_bboxes, BBOX_TYPES
+from ..utility.utility import string_to_color, normalize_bboxes, BBOX_TYPES, BrowserH264, VideoFileReader
+from ..utility.resample import RESAMPLE_METHODS, resize as kj_resample
 
 try:
     from server import PromptServer, BinaryEventTypes
@@ -2911,7 +2913,7 @@ v2 of the node. This node is only kept to not completely break older workflows.
         return(image, image.shape[2], image.shape[1],)
 
 class ImageResizeKJv2:
-    upscale_methods = ["nearest-exact", "bilinear", "area", "bicubic", "lanczos", "nvidia_rtx_vsr"]
+    upscale_methods = ["nearest-exact", "bilinear", "area", "bicubic", "lanczos"] + RESAMPLE_METHODS + ["nvidia_rtx_vsr"]
     @classmethod
     def INPUT_TYPES(s):
         return {
@@ -2919,7 +2921,7 @@ class ImageResizeKJv2:
                 "image": ("IMAGE",),
                 "width": ("INT", { "default": 512, "min": 0, "max": MAX_RESOLUTION, "step": 1, }),
                 "height": ("INT", { "default": 512, "min": 0, "max": MAX_RESOLUTION, "step": 1, }),
-                "upscale_method": (s.upscale_methods,),
+                "upscale_method": (s.upscale_methods, {"tooltip": "bicubic_antialias: bicubic that averages instead of aliasing when shrinking.\nlanczos_antiring: float Lanczos3 without halos, also runs on GPU.\nssim_downscale: crisper downscale that restores lost local contrast, no halos; same as lanczos_antiring when enlarging."}),
                 "keep_proportion": (["stretch", "resize", "pad", "pad_edge", "pad_edge_pixel", "crop", "pillarbox_blur", "total_pixels"], { "default": False }),
                 "pad_color": ("STRING", { "default": "0, 0, 0", "tooltip": "Color to use for padding."}),
                 "crop_position": (["center", "top", "bottom", "left", "right"], { "default": "center" }),
@@ -2927,7 +2929,7 @@ class ImageResizeKJv2:
             },
             "optional" : {
                 "mask": ("MASK",),
-                "device": (["cpu", "gpu"],),
+                "device": (["cpu", "gpu"], {"default": "gpu"}),
                 #"per_batch": ("INT", { "default": 0, "min": 0, "max": MAX_RESOLUTION, "step": 1, "tooltip": "Process images in sub-batches to reduce memory usage. 0 disables sub-batching."}),
             },
              "hidden": {
@@ -2959,11 +2961,11 @@ highest dimension.
             mask = common_upscale(mask.unsqueeze(1), W, H, "bilinear", crop="disabled").squeeze(1)
 
         if device == "gpu":
-            if upscale_method == "lanczos":
-                raise ValueError("Lanczos is not supported on the GPU")
             device = model_management.get_torch_device()
         else:
             device = torch.device("cpu")
+        # lanczos on cpu stays on PIL for identical results with older workflows; elsewhere it uses the float torch version
+        torch_methods = RESAMPLE_METHODS + (["lanczos"] if device.type != "cpu" else [])
 
         pillarbox_blur = keep_proportion == "pillarbox_blur"
 
@@ -3043,7 +3045,7 @@ highest dimension.
                 bytes_per_elem = image.element_size()  # typically 4 for float32
                 est_total_bytes = B * height * width * C * bytes_per_elem
                 est_mb = est_total_bytes / (1024 * 1024)
-                msg = f"<tr><td>Resize v2</td><td>estimated output ~{est_mb:.2f} MB; batching {per_batch}/{B}</td></tr>"
+                msg = f"Resize v2: estimated output ~{est_mb:.2f} MB; batching {per_batch}/{B}"
                 if unique_id and PromptServer is not None:
                     try:
                         PromptServer.instance.send_progress_text(msg, unique_id)
@@ -3114,6 +3116,11 @@ highest dimension.
                 out_image = torch.stack(upscaled_frames, dim=0).movedim(1, -1).cpu()
                 if out_mask is not None:
                     out_mask = common_upscale(out_mask.unsqueeze(1), width, height, "bilinear", crop="disabled").squeeze(1)
+            elif upscale_method in torch_methods:
+                out_image = kj_resample(out_image.movedim(-1, 1), width, height, upscale_method).movedim(1, -1)
+                if out_mask is not None:
+                    mask_method = upscale_method if upscale_method in ("bicubic_antialias", "lanczos") else "lanczos_antiring"
+                    out_mask = kj_resample(out_mask.unsqueeze(1), width, height, mask_method).squeeze(1).clamp(0, 1)
             else:
                 out_image = common_upscale(out_image.movedim(-1,1), width, height, upscale_method, crop="disabled").movedim(1,-1)
                 if out_mask is not None:
@@ -3167,7 +3174,7 @@ highest dimension.
                 if unique_id and PromptServer is not None:
                     try:
                         PromptServer.instance.send_progress_text(
-                            f"<tr><td>Resize v2</td><td>batch {current_batch}/{total_batches} · images {end_idx}/{B}</td></tr>",
+                            f"Resize v2: batch {current_batch}/{total_batches} · images {end_idx}/{B}",
                             unique_id
                         )
                     except Exception:
@@ -3191,7 +3198,7 @@ highest dimension.
                 element_size = out_image.element_size()
                 memory_size_mb = (num_elements * element_size) / (1024 * 1024)
                 PromptServer.instance.send_progress_text(
-                    f"<tr><td>Output: </td><td><b>{out_image.shape[0]}</b> x <b>{out_image.shape[2]}</b> x <b>{out_image.shape[1]} | {memory_size_mb:.2f}MB</b></td></tr>",
+                    f"Output: {out_image.shape[0]} x {out_image.shape[2]} x {out_image.shape[1]} | {memory_size_mb:.2f}MB",
                     unique_id
                 )
             except Exception:
@@ -3615,6 +3622,136 @@ class ImageGridtoBatch:
 
         return (img_tensor,)
 
+# keyframe base_q_idx core's random-access SVT-AV1 picks for crf 1-63, per SVT input-size class (pixel limit, table)
+_SVT_RA_QIDX = (
+    (1497600, [0, 3, 7, 9, 12, 15, 17, 20, 23, 26, 28, 32, 34, 37, 39, 43, 45, 47, 50, 53, 56, 58, 61, 64, 69, 76, 81, 86, 91, 96, 99, 104, 107, 111, 116, 121, 124, 128, 132, 137, 140, 144, 148, 151, 155, 159, 163, 167, 171, 174, 178, 182, 187, 191, 196, 201, 206, 212, 218, 224, 230, 237, 245]),
+    (21012480, [0, 0, 4, 5, 9, 11, 13, 16, 18, 20, 23, 25, 27, 30, 31, 34, 35, 38, 40, 43, 45, 47, 50, 52, 57, 61, 66, 69, 74, 78, 84, 92, 96, 99, 103, 107, 111, 116, 121, 124, 128, 132, 136, 140, 143, 147, 151, 154, 158, 162, 166, 170, 174, 178, 183, 188, 193, 199, 206, 213, 221, 230, 239]),
+    (None, [0, 0, 3, 4, 7, 9, 11, 13, 16, 17, 19, 21, 24, 25, 27, 30, 31, 33, 35, 38, 39, 41, 44, 46, 50, 53, 57, 61, 66, 69, 74, 81, 86, 91, 97, 100, 104, 108, 112, 117, 121, 124, 128, 132, 136, 139, 143, 147, 151, 154, 158, 162, 166, 170, 175, 180, 185, 191, 198, 205, 214, 224, 235]),
+)
+# low-delay base_q_idx for crf 1-63 (size independent), caps at 181 so min-qp covers the rest
+_SVT_LD_QIDX = [0, 0, 1, 1, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 11, 12, 13, 14, 15, 16, 17, 18, 20, 22, 24, 26, 28, 30, 33, 36, 39, 41, 45, 49, 53, 57, 62, 67, 72, 78, 85, 91, 97, 101, 106, 110, 116, 121, 125, 129, 134, 139, 143, 147, 152, 156, 160, 164, 169, 174, 181]
+
+def _svt_still_options(crf, pixels):
+    target = next(t for limit, t in _SVT_RA_QIDX if limit is None or pixels < limit)[crf - 1]
+    if target <= _SVT_LD_QIDX[-1]:
+        ld_crf = min(range(len(_SVT_LD_QIDX)), key=lambda i: abs(_SVT_LD_QIDX[i] - target)) + 1
+        return {"crf": str(ld_crf), "preset": "8", "svtav1-params": "pred-struct=1"}
+    return {"crf": "63", "preset": "8", "svtav1-params": f"pred-struct=1:min-qp={min(63, (target + 2) // 4)}"}
+
+_SVT_MAX_W, _SVT_MAX_H = 16384, 8704  # SVT-AV1 frame size limit, larger images are written as an AVIF grid
+
+def _encode_svt_still(image, target, options):
+    import av
+    from comfy_extras.nodes_images import _avif_frame, _set_avif_color_properties
+    h, w = image.shape[0], image.shape[1]
+    with av.open(target, mode="w", format="avif") as container:
+        stream = container.add_stream("libsvtav1", rate=1)
+        stream.width, stream.height, stream.pix_fmt = w, h, "yuv420p"
+        stream.options = options
+        _set_avif_color_properties(stream.codec_context, "sRGB")
+        for packet in stream.encode(_avif_frame(image, "8-bit YUV420", "sRGB", "yuv420p")):
+            container.mux(packet)
+        for packet in stream.encode(None):
+            container.mux(packet)
+
+def _bmff_iter(data, start, end):
+    pos = start
+    while pos < end:
+        size, kind = struct.unpack_from(">I4s", data, pos)
+        header = 8
+        if size == 1:
+            size, header = struct.unpack_from(">Q", data, pos + 8)[0], 16
+        elif size == 0:
+            size = end - pos
+        yield kind, pos, pos + header, pos + size
+        pos += size
+
+def _bmff_box(kind, payload, version=None, flags=0):
+    if version is not None:
+        payload = struct.pack(">I", (version << 24) | flags) + payload
+    return struct.pack(">I4s", 8 + len(payload), kind) + payload
+
+def _write_avif_grid(image, file_path, options):
+    # equal-size tiles (edge-padded) cropped by the grid item; iloc v0 + trailing mdat keeps core's inject_avif_metadata working
+    h, w = image.shape[0], image.shape[1]
+    gw, gh = w + w % 2, h + h % 2  # 4:2:0 grids must have even output size (libavif rejects odd), clap crops back
+    cols, rows = -(-gw // _SVT_MAX_W), -(-gh // _SVT_MAX_H)
+    tw, th = -(-gw // cols), -(-gh // rows)
+    tw, th = tw + tw % 2, th + th % 2
+    tiles, props = [], None
+    for r in range(rows):
+        for c in range(cols):
+            tile = image[r * th:(r + 1) * th, c * tw:(c + 1) * tw]
+            if tile.shape[0] < th:
+                tile = torch.cat([tile, tile[-1:].expand(th - tile.shape[0], -1, -1)], 0)
+            if tile.shape[1] < tw:
+                tile = torch.cat([tile, tile[:, -1:].expand(-1, tw - tile.shape[1], -1)], 1)
+            buf = BytesIO()
+            _encode_svt_still(tile, buf, options)
+            data = buf.getvalue()
+            meta = next((b, e) for k, _, b, e in _bmff_iter(data, 0, len(data)) if k == b"meta")
+            meta = {k: (p, b, e) for k, p, b, e in _bmff_iter(data, meta[0] + 4, meta[1])}
+            iloc = meta[b"iloc"][1]
+            if data[iloc] != 0 or data[iloc + 4] != 0x44 or struct.unpack_from(">H", data, iloc + 6)[0] != 1 or struct.unpack_from(">H", data, iloc + 12)[0] != 1:
+                raise RuntimeError("Unexpected AVIF tile layout from the encoder.")
+            offset, length = struct.unpack_from(">II", data, iloc + 14)
+            tiles.append(data[offset:offset + length])
+            if props is None:
+                ipco = next((b, e) for k, _, b, e in _bmff_iter(data, *meta[b"iprp"][1:]) if k == b"ipco")
+                props = {k: data[p:e] for k, p, _, e in _bmff_iter(data, *ipco)}
+                props[b"hdlr"] = data[meta[b"hdlr"][0]:meta[b"hdlr"][2]]
+
+    n = len(tiles)
+    wide = gw > 0xFFFF or gh > 0xFFFF
+    grid = struct.pack(">BBBB", 0, int(wide), rows - 1, cols - 1) + struct.pack(">II" if wide else ">HH", gw, gh)
+    # property indices: 1 ispe(grid), 2 ispe(tile), 3 pixi, 4 av1C, 5 colr, 6 clap (odd sizes only)
+    ipco = _bmff_box(b"ispe", struct.pack(">II", gw, gh), 0) + _bmff_box(b"ispe", struct.pack(">II", tw, th), 0) + props[b"pixi"] + props[b"av1C"] + props[b"colr"]
+    grid_props = [1, 3, 5]
+    if (gw, gh) != (w, h):
+        ipco += _bmff_box(b"clap", struct.pack(">IIIIiIiI", w, 1, h, 1, w - gw, 2, h - gh, 2))  # top-left aligned crop
+        grid_props.append(0x86)  # libavif rejects a non-essential clap
+    ipco = _bmff_box(b"ipco", ipco)
+    ipma = struct.pack(">IHB", n + 1, 1, len(grid_props)) + bytes(grid_props) + b"".join(struct.pack(">HB", 2 + i, 4) + bytes([2, 3, 0x84, 5]) for i in range(n))
+    iprp = _bmff_box(b"iprp", ipco + _bmff_box(b"ipma", ipma, 0))
+    infe = [_bmff_box(b"infe", struct.pack(">HH4s", 1, 0, b"grid") + b"\x00", 2)]
+    infe += [_bmff_box(b"infe", struct.pack(">HH4s", 2 + i, 0, b"av01") + b"\x00", 2, flags=1) for i in range(n)]  # hidden cells
+    iinf = _bmff_box(b"iinf", struct.pack(">H", n + 1) + b"".join(infe), 0)
+    iref = _bmff_box(b"iref", _bmff_box(b"dimg", struct.pack(">HH", 1, n) + b"".join(struct.pack(">H", 2 + i) for i in range(n))), 0)
+    pitm = _bmff_box(b"pitm", struct.pack(">H", 1), 0)
+    ftyp = _bmff_box(b"ftyp", b"avif" + struct.pack(">I", 0) + b"avifmif1miaf")
+    payload = len(grid) + sum(len(t) for t in tiles)
+    if payload > 0xFFFFFFF0:
+        raise ValueError("AVIF grid exceeds 4GB.")
+
+    def build_meta(base):
+        entries = []
+        for item_id, length in [(1, len(grid))] + [(2 + i, len(t)) for i, t in enumerate(tiles)]:
+            entries.append(struct.pack(">HHHII", item_id, 0, 1, base, length))
+            base += length
+        iloc = _bmff_box(b"iloc", bytes([0x44, 0x00]) + struct.pack(">H", n + 1) + b"".join(entries), 0)
+        return _bmff_box(b"meta", props[b"hdlr"] + pitm + iloc + iinf + iref + iprp, 0)
+
+    meta = build_meta(len(ftyp) + len(build_meta(0)) + 8)
+    with open(file_path, "wb") as f:
+        f.write(ftyp + meta + struct.pack(">I4s", 8 + payload, b"mdat") + grid)
+        for t in tiles:
+            f.write(t)
+
+def _save_avif_still(image, file_path, crf, metadata=None):
+    # low-delay skips the random-access lookahead/mini-GOP buffers (~7GB at 16MP) that a single frame never uses
+    try:
+        from comfy_extras.nodes_images import inject_avif_metadata  # not in older ComfyUI
+    except ImportError:
+        raise RuntimeError("AVIF saving requires a newer ComfyUI version.")
+    h, w = image.shape[0], image.shape[1]
+    options = _svt_still_options(crf, w * h)
+    if w <= _SVT_MAX_W and h <= _SVT_MAX_H:
+        _encode_svt_still(image, file_path, options)
+    else:
+        _write_avif_grid(image, file_path, options)
+    if metadata:
+        inject_avif_metadata(file_path, metadata)
+
 class SaveImageKJ:
     def __init__(self):
         self.type = "output"
@@ -3632,6 +3769,8 @@ class SaveImageKJ:
             "optional": {
                 "caption_file_extension": ("STRING", {"default": ".txt", "tooltip": "The extension for the caption file. Limited to plain-text/data formats."}),
                 "caption": ("STRING", {"forceInput": True, "tooltip": "string to save as .txt file"}),
+                "format": (["png", "jpeg (no metadata)", "webp", "avif"], {"default": "png", "tooltip": "File format. png, webp and avif embed the workflow so it can be loaded back into ComfyUI."}),
+                "quality": ("INT", {"default": 90, "min": 1, "max": 100, "tooltip": "Quality for jpeg, webp and avif, ignored for png. For avif it maps to the encoder CRF the same way libavif does (90 = CRF 6)."}),
             },
             "hidden": {
                 "prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO"
@@ -3647,7 +3786,7 @@ class SaveImageKJ:
     CATEGORY = "KJNodes/image"
     DESCRIPTION = "Saves the input images to your ComfyUI output directory."
 
-    def save_images(self, images, output_folder, filename_prefix="ComfyUI", prompt=None, extra_pnginfo=None, caption=None, caption_file_extension=".txt"):
+    def save_images(self, images, output_folder, filename_prefix="ComfyUI", prompt=None, extra_pnginfo=None, caption=None, caption_file_extension=".txt", format="png", quality=90):
         filename_prefix += self.prefix_append
 
         if os.path.isabs(output_folder):
@@ -3655,6 +3794,12 @@ class SaveImageKJ:
                 os.makedirs(output_folder, exist_ok=True)
             full_output_folder = output_folder
             _, filename, counter, subfolder, filename_prefix = folder_paths.get_save_image_path(filename_prefix, output_folder, images[0].shape[1], images[0].shape[0])
+            # previews are served relative to the output dir, so only folders inside it can be previewed
+            try:
+                rel = os.path.relpath(output_folder, folder_paths.get_output_directory())
+            except ValueError:  # different drive
+                rel = ".."
+            subfolder = None if rel == ".." or rel.startswith(".." + os.sep) else ("" if rel == "." else rel)
         else:
             self.output_dir = folder_paths.get_output_directory()
             full_output_folder, filename, counter, subfolder, filename_prefix = folder_paths.get_save_image_path(filename_prefix, self.output_dir, images[0].shape[1], images[0].shape[0])
@@ -3667,28 +3812,57 @@ class SaveImageKJ:
             if caption_file_extension.lower() not in SaveStringKJ.ALLOWED_EXTENSIONS:
                 raise ValueError(f"Disallowed caption extension '{caption_file_extension}'. Allowed: {', '.join(SaveStringKJ.ALLOWED_EXTENSIONS)}")
 
+        metadata = None
+        if not args.disable_metadata:
+            metadata = {}
+            if prompt is not None:
+                metadata["prompt"] = prompt
+            if extra_pnginfo is not None:
+                metadata.update(extra_pnginfo)
+
+        # webp uses the same EXIF layout as core's SaveAnimatedWEBP: "key:json" strings in IFD0
+        exif = None
+        if metadata and format == "webp":
+            exif = Image.Exif()
+            tag = 0x010F
+            for key, value in metadata.items():
+                exif[0x0110 if key == "prompt" else tag] = f"{key}:{json.dumps(value)}"
+                if key != "prompt":
+                    tag -= 1
+
+        ext = "jpg" if format.startswith("jpeg") else format
         results = list()
         for (batch_number, image) in enumerate(images):
-            i = 255. * image.cpu().numpy()
-            img = Image.fromarray(np.clip(i, 0, 255).astype(np.uint8))
-            metadata = None
-            if not args.disable_metadata:
-                metadata = PngInfo()
-                if prompt is not None:
-                    metadata.add_text("prompt", json.dumps(prompt))
-                if extra_pnginfo is not None:
-                    for x in extra_pnginfo:
-                        metadata.add_text(x, json.dumps(extra_pnginfo[x]))
-
             filename_with_batch_num = filename.replace("%batch_num%", str(batch_number))
             base_file_name = f"{filename_with_batch_num}_{counter:05}_"
-            file = f"{base_file_name}.png"
-            img.save(os.path.join(full_output_folder, file), pnginfo=metadata, compress_level=self.compress_level)
-            results.append({
-                "filename": file,
-                "subfolder": subfolder,
-                "type": self.type
-            })
+            file = f"{base_file_name}.{ext}"
+            file_path = os.path.join(full_output_folder, file)
+
+            if format == "avif":
+                crf = max(1, ((100 - quality) * 63 + 50) // 100)
+                _save_avif_still(image[..., :3], file_path, crf, metadata=metadata or None)
+            else:
+                i = 255. * image.cpu().numpy()
+                img = Image.fromarray(np.clip(i, 0, 255).astype(np.uint8))
+                if format == "png":
+                    pnginfo = None
+                    if metadata:
+                        pnginfo = PngInfo()
+                        for key, value in metadata.items():
+                            pnginfo.add_text(key, json.dumps(value))
+                    img.save(file_path, pnginfo=pnginfo, compress_level=self.compress_level)
+                elif format == "webp":
+                    img.save(file_path, quality=quality, exif=exif or b"")
+                else:
+                    if img.mode not in ("RGB", "L"):
+                        img = img.convert("RGB")
+                    img.save(file_path, quality=quality)
+            if subfolder is not None:
+                results.append({
+                    "filename": file,
+                    "subfolder": subfolder,
+                    "type": self.type
+                })
             if caption is not None:
                 txt_file = base_file_name + caption_file_extension
                 file_path = os.path.join(full_output_folder, txt_file)
@@ -3700,7 +3874,7 @@ class SaveImageKJ:
 
             counter += 1
 
-        return file, 
+        return {"ui": {"images": results}, "result": (file,)}
 
 class SaveStringKJ:
     ALLOWED_EXTENSIONS = [".txt", ".caption", ".json", ".yaml", ".yml", ".md", ".csv", ".tsv", ".xml", ".log", ".ini", ".toml"]
@@ -3856,15 +4030,16 @@ class FastPreviewBatch(io.ComfyNode):
     def define_schema(cls):
         return io.Schema(
             node_id="FastPreviewBatch",
-            display_name="Fast Preview Batch",
+            display_name="Fast Preview Image Batch",
+            search_aliases=["fast", "preview", "image", "batch", "video", "grid", "thumbnail"],
             category="KJNodes/experimental",
-            description="Encodes an image batch as an all-I-frame H.264 MP4 thumbnail strip "
+            description="Encodes an image batch or video as an all-I-frame H.264 MP4 thumbnail strip "
                         "and shows it as an interactive grid. Click a tile to enlarge with "
                         "prev/next browsing. Avoids materializing N PNGs.",
             inputs=[
-                io.MultiType.Input("input", [io.Image, io.Mask], tooltip="Image or mask batch to preview."),
+                io.MultiType.Input("input", [io.Image, io.Mask, io.Video], tooltip="Image/mask batch or video to preview."),
                 io.Int.Input("max_thumb_size", default=512, min=512, max=1024, step=8,
-                             tooltip="Detail-view (mp4) thumbnail max side. Strip thumbs for the grid are auto-capped at 256."),
+                             tooltip="Detail-view (mp4) thumbnail max side. Strip thumbs for the grid are auto-capped at 256 (smaller above 1024 frames)."),
                 io.Int.Input("crf", default=25, min=0, max=51, step=1,
                              tooltip="H.264 CRF. Lower = higher quality / larger file."),
                 io.Int.Input("max_grid_frames", default=1024, min=1, max=4096, step=1,
@@ -3878,126 +4053,187 @@ class FastPreviewBatch(io.ComfyNode):
         import av
         import threading
         import queue as _queue
-        if input.ndim == 3:
-            images = input.reshape((-1, 1, input.shape[-2], input.shape[-1])).movedim(1, -1).expand(-1, -1, -1, 3)
-        else:
-            images = input
-        B, H, W, _ = images.shape
-
-        if B > max_grid_frames:
-            idx = torch.linspace(0, B - 1, max_grid_frames).round().long().tolist()
-        else:
-            idx = list(range(B))
-        total = len(idx)
-
-        scale = min(1.0, max_thumb_size / max(H, W))
-        new_w = max(2, int(round(W * scale)))
-        new_h = max(2, int(round(H * scale)))
-        # yuv420p needs even dimensions
-        new_w -= new_w & 1
-        new_h -= new_h & 1
-
-        # Strip thumbs serve the grid only; cap at 256 so the tiled JPEG stays well
-        # under any browser image-decode limit regardless of detail-view size.
-        STRIP_MAX = 256
-        strip_scale = min(1.0, STRIP_MAX / max(new_h, new_w))
-        strip_w = max(2, int(round(new_w * strip_scale)))
-        strip_h = max(2, int(round(new_h * strip_scale)))
-
-        output_dir = folder_paths.get_temp_directory()
-        prefix = "kj_batch_preview_" + ''.join(random.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(6))
-        full_output_folder, filename, counter, subfolder, _ = folder_paths.get_save_image_path(
-            prefix, output_dir, new_w, new_h
-        )
-        file = f"{filename}_{counter:05}_.mp4"
-        filepath = os.path.join(full_output_folder, file)
-        strip_file = f"{filename}_{counter:05}_grid.jpg"
-        strip_path = os.path.join(full_output_folder, strip_file)
-
-        # Square-ish tiling for the JS grid renderer.
-        strip_cols = max(1, int(math.ceil(math.sqrt(total))))
-        strip_rows = int(math.ceil(total / strip_cols))
-        strip_arr = np.zeros((strip_rows * strip_h, strip_cols * strip_w, 3), dtype=np.uint8)
-
+        from av.video.reformatter import VideoReformatter
         fps = 30
-        container = av.open(filepath, mode="w")
+        crop = None
+        reader = writer = producer_thread = None
+        stop = threading.Event()
+        frame_queue = _queue.Queue(maxsize=2)
         try:
-            stream = container.add_stream("libx264", rate=Fraction(fps, 1))
-            stream.width = new_w
-            stream.height = new_h
-            stream.pix_fmt = "yuv420p"
-            stream.options = {"crf": str(crf), "preset": "ultrafast", "g": "1", "tune": "fastdecode"}
+            # File-backed video is decoded straight to thumbnail size instead of materializing full-res float frames.
+            # Without a frame count (B None) the stream is taken unstrided
+            stream_video = VideoFileReader.supports(input)
+            if stream_video:
+                reader = VideoFileReader(input)
+                B, fps, W, H, src_rot, crop = reader.count, reader.fps, reader.width, reader.height, reader.rotation, reader.crop
+            else:
+                if isinstance(input, torch.Tensor):
+                    images = input
+                else:
+                    components = input.get_components()
+                    images, fps = components.images, components.frame_rate
+                if images.ndim == 3:
+                    images = images.reshape((-1, 1, images.shape[-2], images.shape[-1])).movedim(1, -1).expand(-1, -1, -1, 3)
+                B, H, W, _ = images.shape
+                if B == 0:
+                    raise ValueError("Nothing to preview, the input is empty.")
+            fps = Fraction(fps).limit_denominator(1001) if fps and fps > 0 else Fraction(30)
 
-            chunk_size = 32
-            need_resize = (new_h, new_w) != (H, W)
+            idx = torch.linspace(0, B - 1, max_grid_frames).round().long().tolist() if B is not None and B > max_grid_frames else None
+            # Planned frame count; for video B can be a metadata estimate, the strip grows or trims to what arrives
+            total = len(idx) if idx is not None else min(B or max_grid_frames, max_grid_frames)
+
+            scale = min(1.0, max_thumb_size / max(H, W))
+            new_w = max(2, int(round(W * scale)))
+            new_h = max(2, int(round(H * scale)))
+            # yuv420p needs even dimensions
+            new_w -= new_w & 1
+            new_h -= new_h & 1
+
+            # Strip thumbs serve the grid only; cap cells at 256 and the whole tiled JPEG at
+            # ~8192px per side so it stays under browser image-decode limits at any frame count.
+            strip_cols = max(1, int(math.ceil(math.sqrt(total))))
+            strip_scale = min(1.0, min(256, 8192 // strip_cols) / max(new_h, new_w))
+            strip_w = max(2, int(round(new_w * strip_scale)))
+            strip_h = max(2, int(round(new_h * strip_scale)))
             need_strip_resize = (strip_h, strip_w) != (new_h, new_w)
-            mode = 'area' if scale < 1.0 else 'bilinear'
-            work_device = model_management.get_torch_device()
 
-            def _to_numpy_nhwc_u8(t):
-                return (t.mul(255).clamp(0, 255)
-                         .to(dtype=torch.uint8, device='cpu')
-                         .permute(0, 2, 3, 1).contiguous().numpy())
+            output_dir = folder_paths.get_temp_directory()
+            prefix = "kj_batch_preview_" + ''.join(random.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(6))
+            full_output_folder, filename, counter, subfolder, _ = folder_paths.get_save_image_path(
+                prefix, output_dir, new_w, new_h
+            )
+            file = f"{filename}_{counter:05}_.mp4"
+            filepath = os.path.join(full_output_folder, file)
+            strip_file = f"{filename}_{counter:05}_grid.jpg"
+            strip_path = os.path.join(full_output_folder, strip_file)
 
-            # Producer: GPU resize + transfer; consumer (this thread): PyAV encode.
-            # PyTorch GPU ops, host transfers, and PyAV's libx264 call all release the
-            # GIL, so threading actually overlaps the two stages.
-            frame_queue = _queue.Queue(maxsize=2)
+            # Tagged BT.709 like core's sRGB video so the mp4 matches the JPEG grid strip in the browser
+            writer = BrowserH264(filepath, new_w, new_h, fps, {"crf": str(crf), "preset": "ultrafast", "g": "1", "tune": "fastdecode"})
+
+            # Image batches: GPU resize in chunks of 32
+            def tensor_chunks(chunk_size=32):
+                order = idx if idx is not None else list(range(B))
+                need_resize = (new_h, new_w) != (H, W)
+                mode = 'area' if scale < 1.0 else 'bilinear'
+                work_device = model_management.get_torch_device()
+
+                def _to_numpy_nhwc_u8(t):
+                    return (t.mul(255).clamp(0, 255)
+                             .to(dtype=torch.uint8, device='cpu')
+                             .permute(0, 2, 3, 1).contiguous().numpy())
+
+                for c_start in range(0, len(order), chunk_size):
+                    sel = (images[order[c_start:c_start + chunk_size], ..., :3].permute(0, 3, 1, 2).contiguous()
+                                                                          .to(device=work_device, non_blocking=True))
+                    sel_video = F.interpolate(sel, size=(new_h, new_w), mode=mode) if need_resize else sel
+                    sel_strip = F.interpolate(sel_video, size=(strip_h, strip_w), mode='area') if need_strip_resize else sel_video
+                    video_frames = _to_numpy_nhwc_u8(sel_video)
+                    strip_frames = video_frames if sel_strip is sel_video else _to_numpy_nhwc_u8(sel_strip)
+                    del sel, sel_video, sel_strip
+                    yield video_frames, strip_frames
+
+            # Video: swscale converts and downscales in one pass. One frame per item, a sparse stride decodes
+            # many source frames per kept one. Shared reformatters, a fresh SwsContext per frame costs ~3ms.
+            def video_chunks():
+                limit = total if idx is not None else max_grid_frames
+                thumb_ref, strip_ref = VideoReformatter(), VideoReformatter()
+                out_i = 0
+                for src_i, frame in enumerate(reader):
+                    # Stop is checked per decoded frame, not per kept one, so cancel never waits out a sparse stride
+                    if stop.is_set() or out_i >= limit:
+                        break
+                    if idx is not None and src_i < idx[out_i]:
+                        continue
+                    if crop is None:
+                        rot = src_rot
+                        tw, th = (new_h, new_w) if rot % 2 else (new_w, new_h)
+                        small = thumb_ref.reformat(frame, width=tw, height=th, format="rgb24", interpolation="AREA")
+                    else:
+                        # Rotate and crop at full res in display coordinates like core, then downscale
+                        rot = 0
+                        region = av.VideoFrame.from_ndarray(reader.rgb(frame), format="rgb24")
+                        small = thumb_ref.reformat(region, width=new_w, height=new_h, interpolation="AREA")
+                    v = small.to_ndarray()
+                    if need_strip_resize:
+                        sw, sh = (strip_h, strip_w) if rot % 2 else (strip_w, strip_h)
+                        s = strip_ref.reformat(small, width=sw, height=sh, interpolation="AREA").to_ndarray()
+                    else:
+                        s = v
+                    if rot:
+                        v = np.rot90(v, k=rot, axes=(0, 1))
+                        s = np.rot90(s, k=rot, axes=(0, 1))
+                    out_i += 1
+                    yield [np.ascontiguousarray(v)], [s]
+
+            # Producer thread prepares frames while this thread encodes; torch, swscale and libx264 release the GIL
             producer_error = [None]
 
-            def producer():
+            def producer(chunks):
                 try:
-                    for c_start in range(0, total, chunk_size):
-                        c_idx = idx[c_start:c_start + chunk_size]
-                        sel = (images[c_idx, ..., :3].permute(0, 3, 1, 2).contiguous()
-                                                      .to(device=work_device, non_blocking=True))
-                        sel_video = F.interpolate(sel, size=(new_h, new_w), mode=mode) if need_resize else sel
-                        sel_strip = F.interpolate(sel_video, size=(strip_h, strip_w), mode='area') if need_strip_resize else sel_video
-                        video_frames = _to_numpy_nhwc_u8(sel_video)
-                        strip_frames = video_frames if sel_strip is sel_video else _to_numpy_nhwc_u8(sel_strip)
-                        del sel, sel_video, sel_strip
-                        frame_queue.put((c_start, video_frames, strip_frames))
+                    for item in chunks:
+                        if stop.is_set():
+                            break
+                        frame_queue.put(item)
                 except Exception as e:
                     producer_error[0] = e
                 finally:
                     frame_queue.put(None)
 
-            producer_thread = threading.Thread(target=producer, daemon=True)
+            producer_thread = threading.Thread(target=producer, args=(video_chunks() if stream_video else tensor_chunks(),), daemon=True)
             producer_thread.start()
 
             pbar = ProgressBar(total)
+            strip_arr = np.zeros((int(math.ceil(total / strip_cols)) * strip_h, strip_cols * strip_w, 3), dtype=np.uint8)
+            count = 0
             while True:
-                item = frame_queue.get()
+                # Checked per wait as well as via pbar, a sparse stride can decode for seconds per kept frame
+                model_management.throw_exception_if_processing_interrupted()
+                try:
+                    item = frame_queue.get(timeout=0.25)
+                except _queue.Empty:
+                    continue
                 if item is None:
                     break
-                c_start, video_frames, strip_frames = item
-                for i in range(video_frames.shape[0]):
-                    global_idx = c_start + i
-                    sr = global_idx // strip_cols
-                    sc = global_idx % strip_cols
-                    strip_arr[sr * strip_h:(sr + 1) * strip_h, sc * strip_w:(sc + 1) * strip_w] = strip_frames[i]
-                    frame = av.VideoFrame.from_ndarray(video_frames[i], format="rgb24")
-                    for packet in stream.encode(frame):
-                        container.mux(packet)
+                for v, s in zip(*item):
+                    r, c = divmod(count, strip_cols)
+                    if (r + 1) * strip_h > strip_arr.shape[0]:
+                        strip_arr = np.concatenate([strip_arr, np.zeros((strip_h,) + strip_arr.shape[1:], dtype=np.uint8)])
+                    strip_arr[r * strip_h:(r + 1) * strip_h, c * strip_w:(c + 1) * strip_w] = s
+                    writer.write(v)
+                    count += 1
                     pbar.update(1)
 
             producer_thread.join()
             if producer_error[0] is not None:
                 raise producer_error[0]
+            if count == 0:
+                raise ValueError("No frames could be decoded from the input.")
 
-            for packet in stream.encode():
-                container.mux(packet)
+            writer.flush()
         finally:
-            container.close()
+            # On interrupt or error, unblock the producer so it exits instead of hanging on a full queue
+            if producer_thread is not None and producer_thread.is_alive():
+                stop.set()
+                while producer_thread.is_alive():
+                    try:
+                        frame_queue.get(timeout=0.1)
+                    except _queue.Empty:
+                        pass
+            if reader is not None:
+                reader.close()
+            if writer is not None:
+                writer.close()
 
-        Image.fromarray(strip_arr).save(strip_path, quality=85)
+        total = count
+        Image.fromarray(strip_arr[:int(math.ceil(total / strip_cols)) * strip_h]).save(strip_path, quality=85)
 
         return io.NodeOutput(ui={"kj_batch_preview": [{
             "filename": file,
             "subfolder": subfolder,
             "type": "temp",
             "frame_count": total,
-            "fps": fps,
+            "fps": float(fps),
             "thumb_w": new_w,
             "thumb_h": new_h,
             "strip_filename": strip_file,
