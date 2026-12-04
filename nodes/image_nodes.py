@@ -3962,7 +3962,6 @@ class FastPreview:
             },
             "hidden": {
                 "unique_id": "UNIQUE_ID",
-                "prompt_id": "PROMPT_ID",
             },
         }
 
@@ -3972,7 +3971,7 @@ class FastPreview:
     OUTPUT_NODE = True
     DESCRIPTION = "Fast image preview using binary websocket, bypassing base64/JSON overhead."
 
-    def preview(self, image, format, max_size, unique_id=None, prompt_id=None):
+    def preview(self, image, format, max_size, unique_id=None):
         arr = image[0].cpu().mul(255).clamp(0, 255).byte().numpy()
         h, w = arr.shape[:2]
 
@@ -3993,16 +3992,26 @@ class FastPreview:
         if PromptServer is not None and unique_id is not None:
             server = PromptServer.instance
             client_supports_metadata = False
+            prompt_id = ""
             if hasattr(BinaryEventTypes, "PREVIEW_IMAGE_WITH_METADATA"):
                 try:
                     from comfy_api import feature_flags
                     client_supports_metadata = feature_flags.supports_feature(
                         server.sockets_metadata, server.client_id, "supports_preview_metadata"
                     )
+                    # newer frontends drop preview frames that carry no prompt_id
+                    from comfy_execution.utils import get_executing_context
+                    prompt_id = get_executing_context().prompt_id
                 except Exception:
-                    client_supports_metadata = False
+                    pass
 
             if client_supports_metadata:
+                try:
+                    # the frontend clears a node's preview when it first sees it running; report finished first so that can't land after the frame
+                    from comfy_execution.progress import get_progress_state
+                    get_progress_state().finish_progress(unique_id)
+                except Exception:
+                    pass
                 server.send_sync(
                     BinaryEventTypes.PREVIEW_IMAGE_WITH_METADATA,
                     (
@@ -4010,7 +4019,7 @@ class FastPreview:
                         {
                             "node_id": unique_id,
                             "display_node_id": unique_id,
-                            "prompt_id": prompt_id or "",
+                            "prompt_id": prompt_id,
                         },
                     ),
                     server.client_id,
