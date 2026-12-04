@@ -410,9 +410,7 @@ def _tiny_vae_decode_frames(decoder, x0, max_frames=None, compile_preview=False)
                 picks = np.linspace(0, len(indices) - 1, max_frames).round().astype(int).tolist()
                 indices = [indices[i] for i in picks]
             frames = decoder.decode_video(x0[:1], frame_indices=indices)
-            # the temporal decoder chains memblock state, so a partial request decodes the prefix instead
-            prefix = getattr(decoder, "decodes_prefix", False) and len(indices) < x0.shape[2]
-            span = (0, len(indices) - 1) if prefix else (indices[0], indices[-1])
+            span = (indices[0], indices[-1])
         frames = None if frames is None or frames.shape[0] == 0 else frames.cpu()
     finally:
         if compiled:

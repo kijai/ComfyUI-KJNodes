@@ -53,7 +53,6 @@ class TinyVAEDecoder:
     Multi-exit checkpoints add "exit.N.*" RGB heads on the trunk output at index N. With max_res set,
     decoding stops at the first exit whose long side reaches it, so the cost follows the preview size
     instead of the latent size."""
-    decodes_prefix = False   # honours frame_indices exactly
 
     def __init__(self, sd, device=None, dtype=None, max_res=0):
         exit_sd = {k[len("exit."):]: sd.pop(k) for k in list(sd) if k.startswith("exit.")}
@@ -127,7 +126,6 @@ def is_taehv_state_dict(sd):
 
 class TAEHVDecoder:
     """Temporal tiny VAE (madebyollin/taehv), decode only."""
-    decodes_prefix = True    # memblock state chains forward, so partial requests decode the prefix
 
     def __init__(self, sd, device=None, dtype=None):
         from comfy.taesd.taehv import TAEHV, conv
@@ -179,11 +177,54 @@ class TAEHVDecoder:
         x = x[:, :-3 * m.t_upscale]
         return x.movedim(2, 1)
 
+    def _decode_tokens(self, latent, tokens):
+        """[B, C, T, H, W] -> [n, 3, H*ratio, W*ratio]: the last pixel frame of each latent token in
+        `tokens`, with the same values the whole-clip decode gives them."""
+        # a MemBlock only reads the previous frame of its own input, so a frame depends on a short
+        # window of tokens: walk back from the picks and skip all the work outside their cone
+        from collections import deque
+        from comfy.taesd.taehv import MemBlock, TGrow
+
+        m, dec = self.model, self.model.decoder
+        picks = [t * m.t_upscale + m.frames_to_trim for t in tokens]
+        need, cur = [None] * len(dec), set(picks)  # need[i]: frames block i has to emit
+        for i in range(len(dec) - 1, -1, -1):
+            need[i] = cur
+            if isinstance(dec[i], TGrow):
+                cur = {j // dec[i].stride for j in cur}
+            elif isinstance(dec[i], MemBlock):
+                cur = cur | {j - 1 for j in cur if j > 0}
+
+        x = m.process_in(latent[:1])
+        out_device = comfy.model_management.intermediate_device()
+        frames, mem = {}, [None] * len(dec)
+        for t in sorted(cur):
+            queue = deque([(x[:, :, t].to(device=self.device, dtype=self.dtype), 0, t)])
+            while queue:
+                xt, i, j = queue.popleft()
+                if i == len(dec):
+                    if m.patch_size > 1:
+                        xt = torch.nn.functional.pixel_shuffle(xt, m.patch_size)
+                    frames[j] = xt[0].to(out_device)
+                    continue
+                b = dec[i]
+                if isinstance(b, MemBlock):
+                    # a frame wanted only as the next one's memory is stored without running the block
+                    if j in need[i]:
+                        queue.appendleft((b(xt, mem[i] if j > 0 else torch.zeros_like(xt)), i + 1, j))
+                    mem[i] = xt
+                elif isinstance(b, TGrow):
+                    xt = b(xt)
+                    for k in reversed(range(b.stride)):
+                        if j * b.stride + k in need[i]:
+                            queue.appendleft((xt[k:k + 1], i + 1, j * b.stride + k))
+                else:
+                    queue.appendleft((b(xt), i + 1, j))
+        return torch.stack([frames[p] for p in picks])
+
     def decode_video(self, latent, frame_indices=None):
         """[B, C, T, H, W] -> [n, 3, H*ratio, W*ratio] on the intermediate device, no repack."""
-        t_total = latent.shape[2]
-        n = t_total if frame_indices is None else max(1, min(len(frame_indices), t_total))
-        if n == t_total:
+        if frame_indices is None or len(frame_indices) >= latent.shape[2]:
             # whole clip asked for, so decode it properly — this returns every pixel frame,
             # which is more than the latent frame count (17 per 5 tokens for H3)
             if self.is_h3:
@@ -191,12 +232,7 @@ class TAEHVDecoder:
                 if out.shape[2] > 0:
                     return out[0].movedim(0, 1)
             return self._decode(latent[:1])[0].movedim(0, 1)
-        # MemBlock state chains forward, so frames can't be sampled across the clip without
-        # decoding everything before them — take a prefix to keep the per-step cost bounded
-        out = self._decode(latent[:1, :, :n])[0].movedim(0, 1)
-        if out.shape[0] > n:
-            out = out[torch.linspace(0, out.shape[0] - 1, n).round().long()]
-        return out
+        return self._decode_tokens(latent, frame_indices)
 
 
 def load_tiny_vae_decoder(name, device=None, dtype=None, max_res=0):
