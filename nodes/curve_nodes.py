@@ -5,6 +5,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageFilter
 import numpy as np
 from ..utility.utility import pil2tensor, tensor2pil
 import folder_paths
+from nodes import MAX_RESOLUTION
 import os
 import random
 
@@ -1417,8 +1418,8 @@ class PointsEditor:
                     'xywh',
                 ],
                 ),
-                "width": ("INT", {"default": 512, "min": 8, "max": 4096, "step": 8}),
-                "height": ("INT", {"default": 512, "min": 8, "max": 4096, "step": 8}),
+                "width": ("INT", {"default": 512, "min": 8, "max": MAX_RESOLUTION, "step": 8}),
+                "height": ("INT", {"default": 512, "min": 8, "max": MAX_RESOLUTION, "step": 8}),
                 "normalize": ("BOOLEAN", {"default": False}),
             },
             "optional": {
