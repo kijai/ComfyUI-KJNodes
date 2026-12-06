@@ -35,9 +35,12 @@ function setColorAndBgColor(node, type) {
 }
 // LGraphEventMode values
 const MODE_ALWAYS = 0;
+const MODE_NEVER = 2;
 const MODE_BYPASS = 4;
 // graphToPrompt calls in progress; GetNode ignores bypass while > 0
 let _resolvingPrompt = 0;
+// Per prompt build: bypassed GetNode -> whether its value would loop back into its own SetNode
+const _feedbackGetters = new Map();
 
 function getDisablePrefix() {
 	return app.ui.settings.getSettingValue("KJNodes.disablePrefix") ?? false;
@@ -198,6 +201,35 @@ function findSetterByName(graph, name) {
 		}
 	}
 	return null;
+}
+
+// True if a GetNode's value would end up in its own SetNode. Walks upstream from that SetNode over links and Set/Get pairs.
+function feedsOwnSetter(getNode) {
+	const seen = new Set();
+	const stack = [];
+	const pushOrigins = (node) => {
+		for (let i = 0; i < (node.inputs?.length ?? 0); i++) {
+			// The base method, so a subgraph node counts as a plain node: SubgraphNode's override returns a link from inside it
+			const link = LGraphNode.prototype.getInputLink.call(node, i);
+			const origin = link && node.graph.getNodeById(link.origin_id);
+			if (origin) stack.push(origin);
+		}
+	};
+	const pushSetterOrigins = (getter) => {
+		const setter = findSetterByName(getter.graph, getter.widgets[0].value)?.node;
+		if (setter) pushOrigins(setter);
+	};
+	pushSetterOrigins(getNode);
+	while (stack.length) {
+		const node = stack.pop();
+		if (node === getNode) return true;
+		if (seen.has(node)) continue;
+		seen.add(node);
+		if (node.type === 'GetNode') {
+			if (node.rawMode !== MODE_NEVER) pushSetterOrigins(node);
+		} else if (node.mode !== MODE_NEVER) pushOrigins(node);
+	}
+	return false;
 }
 
 // Scoped getter lookup: search current graph + descendants (propagate down).
@@ -1009,13 +1041,24 @@ app.registerExtension({
 			}
 
 			// A bypassed node passes its input through, but GetNode has no inputs, so a bypassed
-			// group would drop the value. While building the prompt, report BYPASS as ALWAYS.
+			// group would drop the value. While building the prompt, report BYPASS as ALWAYS,
+			// unless the value would loop back into its own SetNode: then it stays a dead end (NEVER).
 			get mode() {
 				const mode = super.mode;
-				return _resolvingPrompt > 0 && mode === MODE_BYPASS ? MODE_ALWAYS : mode;
+				if (_resolvingPrompt === 0 || mode !== MODE_BYPASS) return mode;
+				if (!_feedbackGetters.has(this)) {
+					const feedback = feedsOwnSetter(this);
+					if (feedback) console.warn(`[KJNodes] Bypassed "${this.title}" would feed its own Set node, leaving it disconnected`);
+					_feedbackGetters.set(this, feedback);
+				}
+				return _feedbackGetters.get(this) ? MODE_NEVER : MODE_ALWAYS;
 			}
 			set mode(value) {
 				super.mode = value;
+			}
+			// The mode as set on the node, without the prompt-building override
+			get rawMode() {
+				return super.mode;
 			}
 
 			onConnectionsChange() {
@@ -1624,10 +1667,11 @@ app.registerExtension({
 				}
 			}
 			_resolvingPrompt++;
+			_feedbackGetters.clear();
 			try {
 				return await originalGraphToPrompt(...args);
 			} finally {
-				_resolvingPrompt--;
+				if (--_resolvingPrompt === 0) _feedbackGetters.clear();
 			}
 		};
 	}
