@@ -54,25 +54,29 @@ function restoreNestedAutogrowLinks(nodeType, prefixes) {
     chainCallback(nodeType.prototype, "onAfterGraphConfigured", function () {
         const saved = pendingAutogrowLinks.get(this);
         pendingAutogrowLinks.delete(this);
-        const graph = this.graph;
-        if (!saved || !graph) return;
+        // frontend 1.61+ skips autogrow growth while the graph is configuring, so relink once configure() has returned
+        if (saved) queueMicrotask(() => relinkAutogrow(this, saved));
+    });
+    function relinkAutogrow(node, saved) {
+        const graph = node.graph;
+        if (!graph) return;
         const ordinal = (name) => parseInt(name.match(/\d+$/)?.[0] ?? "0");
         saved.sort((a, b) => ordinal(a.name) - ordinal(b.name));
         // in ordinal order, so each connect grows the next slot
         for (const s of saved) {
-            const slot = this.inputs.findIndex(i => i.name === s.name);
-            if (slot === -1 || this.isInputConnected(slot)) continue;
+            const slot = node.inputs.findIndex(i => i.name === s.name);
+            if (slot === -1 || node.isInputConnected(slot)) continue;
             // mint the saved link id so the reload doesn't show as an unsaved change
             const state = graph.state;
             const last = state?.lastLinkId;
             if (state && typeof last === "number" && !graph.links.has(s.id)) state.lastLinkId = s.id - 1;
             try {
-                connectById(graph, s.originId, s.originSlot, this.id, slot, graph.reroutes?.get(s.parentId) ? s.parentId : undefined);
+                connectById(graph, s.originId, s.originSlot, node.id, slot, graph.reroutes?.get(s.parentId) ? s.parentId : undefined);
             } finally {
                 if (state && typeof last === "number") state.lastLinkId = Math.max(last, state.lastLinkId);
             }
         }
-    });
+    }
 }
 
 app.registerExtension({
