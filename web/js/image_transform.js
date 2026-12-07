@@ -568,6 +568,8 @@ app.registerExtension({
 
       function drawPreviewRegion(ctx, rx, ry, rw, rh, dx, dy, dw, dh) {
         const rp = getRotatedPreview();
+        // No preview yet (or a 0-size one): drawImage would throw and stop the whole canvas render loop (#687).
+        if (!rp || !rp.width || !rp.height) return;
         const sx = _rotCanvas.width / canvasEl.width, sy = _rotCanvas.height / canvasEl.height;
         ctx.drawImage(rp, rx * sx, ry * sy, rw * sx, rh * sy, dx, dy, dw, dh);
       }
