@@ -955,6 +955,8 @@ app.registerExtension({
             root.addEventListener("mouseleave", () => { mouseOverPanel = false; });
             const onKey = (ev) => {
                 if (!mouseOverPanel) return;
+                const t = ev.target;
+                if (t?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t?.tagName)) return;
                 if (ev.key === " " && clipDurationMs() > 0) {
                     ev.preventDefault();
                     ev.stopPropagation();
