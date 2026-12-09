@@ -464,74 +464,173 @@ Toolbar:
         return io.NodeOutput(dump(caption), preview, _bbox_outputs(boxes, width, height), width, height, ui=ui)
 
 
-_EDIT_LISTS = (("content_change_instructions", "obj"), ("content_that_stay_the_same", "obj"),
-               ("style_change_instructions", "style"), ("style_that_stay_the_same", "style"))
+# Ideogram 4.6 edit caption: one entry per box, the box type picks its list (and the entry's default type).
+_EDIT_LISTS = {"change": ("content_change_instructions", "obj"), "keep": ("content_that_stay_the_same", "obj"),
+               "change style": ("style_change_instructions", "style"), "keep style": ("style_that_stay_the_same", "style")}
+_EDIT_COLORS = {"change": "#E6A23C", "keep": "#6CC06C", "change style": "#B37FEB", "keep style": "#46B4E6"}
 
 
-def _edit_entries(text, default_type):
-    # One entry per line; a leading "obj:", "text:" or "style:" sets the entry type.
-    entries = []
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
+def _edit_kind(box):
+    return box.get("type") if box.get("type") in _EDIT_LISTS else "change"
+
+
+def _position_words(box):
+    # Placed box -> its position in words: the 3x3 cell of its centre, or "most of the image" when it covers half.
+    # Mirrored by positionWords() in ideogram46_edit_prompt_builder.js.
+    x, y, w, h = box.get("x", 0.0), box.get("y", 0.0), box.get("w", 0.0), box.get("h", 0.0)
+    x1, x2 = (max(0.0, min(1.0, v)) for v in sorted((x, x + w)))
+    y1, y2 = (max(0.0, min(1.0, v)) for v in sorted((y, y + h)))
+    if (x2 - x1) * (y2 - y1) >= 0.5:
+        return "covering most of the image"
+    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+    col = "left" if cx < 1 / 3 else "right" if cx >= 2 / 3 else ""
+    row = "top" if cy < 1 / 3 else "bottom" if cy >= 2 / 3 else ""
+    if row and col:
+        return f"in the {row} {col} of the image"
+    if row:
+        return f"at the {row} of the image"
+    if col:
+        return f"on the {col} side of the image"
+    return "in the center of the image"
+
+
+def _edit_caption(instruction, boxes, positions):
+    # Mirrored by buildCaption() in ideogram46_edit_prompt_builder.js.
+    cap = {"high_level_instruction": instruction.strip(), **{key: [] for key, _ in _EDIT_LISTS.values()}}
+    for box in boxes:
+        if not isinstance(box, dict):
             continue
-        etype, sep, desc = line.partition(":")
-        if sep and etype.strip() in ("obj", "text", "style"):
-            entries.append({"type": etype.strip(), "desc": desc.strip()})
+        key, etype = _EDIT_LISTS[_edit_kind(box)]
+        entry = {"type": box.get("etype") or etype}
+        desc = box.get("desc", "") or ""
+        if not box.get("nobbox"):                            # unplaced boxes carry no position
+            if positions == "bbox":
+                entry["bbox"] = _norm_bbox(box)
+            elif positions == "words":
+                words = _position_words(box)
+                d = desc.rstrip()
+                desc = (d[:-1] + ", " + words + "." if d.endswith(".") else d + ", " + words) if d else words
+        entry["desc"] = desc
+        cap[key].append(entry)
+    return {"instruction_caption": cap}
+
+
+def _instruction_to_boxes(cap):
+    # Instruction caption -> editor boxes; entries without a bbox are unplaced placeholders.
+    entries = [(kind, etype, e) for kind, (key, etype) in _EDIT_LISTS.items()
+               if isinstance(cap.get(key), list) for e in cap[key]]
+    boxes = []
+    for i, (kind, etype, e) in enumerate(entries):
+        if not isinstance(e, dict):
+            continue
+        box = {"type": kind, "desc": str(e.get("desc") or "")}
+        if e.get("type") and e["type"] != etype:             # keep an unusual entry type ("text", ...)
+            box["etype"] = str(e["type"])
+        bb = e.get("bbox")
+        if isinstance(bb, (list, tuple)) and len(bb) == 4:
+            ymin, xmin, ymax, xmax = bb
+            box.update(x=xmin / 1000.0, y=ymin / 1000.0, w=(xmax - xmin) / 1000.0, h=(ymax - ymin) / 1000.0)
         else:
-            entries.append({"type": default_type, "desc": line})
-    return entries
+            k = i % 6
+            box.update(x=0.03 + k * 0.035, y=0.03 + k * 0.035, w=0.22, h=0.14, nobbox=True)
+        boxes.append(box)
+    return boxes
 
 
 class Ideogram46EditPromptBuilderKJ(io.ComfyNode):
     @classmethod
     def define_schema(cls):
-        def list_input(name, default_type, tooltip):
-            return io.String.Input(name, multiline=True, default="",
-                                   tooltip=f'{tooltip} One entry per line; start a line with "obj:", "text:" or "style:" to set its type (default {default_type}).')
         return io.Schema(
             node_id="Ideogram46EditPromptBuilderKJ",
             display_name="Ideogram 4.6 Edit Prompt Builder KJ",
             category="KJNodes/text",
-            search_aliases=["ideogram", "edit", "instruction caption", "prompt builder", "json prompt"],
+            search_aliases=["ideogram", "edit", "instruction caption", "bbox", "prompt builder", "json prompt"],
             is_experimental=True,
             description="""
-Builds the instruction caption Ideogram 4.6 is trained on for edits:
-a one-sentence instruction plus what changes and what stays the same,
-for content and for style. Edit captions have no bounding boxes, so
-describe positions in words.
+Visual builder for the instruction caption Ideogram 4.6 edits with: a one-sentence
+instruction plus what changes and what stays the same, for content and for style.
 
-Connect a caption (e.g. the Ideogram 4.6 Magic Prompt output for an
-edit) to import_json to start from it: a non-empty instruction here
-replaces its instruction, and entries here are added to its lists.""",
+Connect the image being edited to 'image' and draw boxes over it. Each box is one
+entry; its type picks the list: change / keep (content), change style / keep style.
+Clear a box's bbox field to make it unplaced (an entry without a position, e.g.
+"everything else stays the same").
+
+'positions' sets how placed boxes reach the caption: 'words' (default) appends where
+the box is ("in the top left of the image"), as the model was trained (edit captions
+have no coordinates); 'bbox' adds a 0-1000 [ymin, xmin, ymax, xmax] bbox (untrained);
+'none' drops the position. Templates and Copy save the output, so in 'words' or 'none'
+mode the boxes come back unplaced.
+
+Canvas controls are the same as in the Ideogram 4 builder; right-click lists the boxes.""",
             inputs=[
+                io.Int.Input("width", default=1024, min=64, max=16384, step=16,
+                             tooltip="Canvas aspect width; follows the connected image."),
+                io.Int.Input("height", default=1024, min=64, max=16384, step=16,
+                             tooltip="Canvas aspect height; follows the connected image."),
                 io.String.Input("high_level_instruction", multiline=True, default="",
                                 tooltip="The edit in one sentence, e.g. 'Make the car red.'"),
-                list_input("content_change_instructions", "obj", "Content that changes, described as it should be after the edit."),
-                list_input("content_that_stay_the_same", "obj", "Content that must stay as in the reference."),
-                list_input("style_change_instructions", "style", "Style changes."),
-                list_input("style_that_stay_the_same", "style", "Style that must stay as in the reference."),
+                io.Combo.Input("positions", options=["words", "bbox", "none"], default="words",
+                               tooltip="How placed boxes are positioned in the caption: 'words' appends where the box "
+                                       "is to its description (trained), 'bbox' adds a 0-1000 [ymin, xmin, ymax, xmax] "
+                                       "bbox (not trained for edits), 'none' omits it."),
+                io.Image.Input("image", optional=True,
+                               tooltip="The image being edited, shown as the editor background (and behind the preview)."),
                 io.String.Input("import_json", default="", optional=True, force_input=True,
-                                tooltip="Optional instruction caption to start from, with or without the instruction_caption wrapper."),
+                                tooltip="Optional instruction caption (e.g. the Ideogram 4.6 Magic Prompt output for an "
+                                        "edit). When connected, it loads into the editor and drives the output per "
+                                        "'import_mode'."),
+                io.String.Input("elements_data", default="", socketless=True, advanced=True,
+                                tooltip="Serialized boxes from the editor (managed by the node UI)."),
+                io.Int.Input("bg_brightness", default=25, min=0, max=100, socketless=True, advanced=True,
+                             tooltip="Background image brightness % (managed by the node UI slider)."),
+                io.Combo.Input("import_mode", options=["when empty", "always"], default="when empty",
+                               tooltip="How a wired import_json is used: 'when empty' only seeds the editor while "
+                                       "it has no boxes (then the editor wins, so you can edit); 'always' makes "
+                                       "the wired JSON authoritative."),
+                io.String.Input("output_format", default="compact", socketless=True, advanced=True,
+                                tooltip="Output JSON formatting (set via the editor toolbar): 'compact' (default) or "
+                                        "'pretty' (indented, for readability)."),
+                io.BoundingBox.Input("bboxes", optional=True, force_input=True,
+                                     tooltip="Optional pixel-space boxes ({x, y, width, height}) used to seed the "
+                                             "editor when it has no boxes. Ignored once boxes exist."),
             ],
-            outputs=[io.String.Output(display_name="prompt")],
+            outputs=[
+                io.String.Output(display_name="prompt"),
+                io.Image.Output(display_name="preview"),
+                io.BoundingBox.Output(display_name="bboxes"),
+            ],
         )
 
     @classmethod
-    def execute(cls, high_level_instruction, content_change_instructions, content_that_stay_the_same,
-                style_change_instructions, style_that_stay_the_same, import_json="") -> io.NodeOutput:
-        caption = {"high_level_instruction": "", **{key: [] for key, _ in _EDIT_LISTS}}
+    def execute(cls, width, height, high_level_instruction, positions, elements_data="", import_json="",
+                import_mode="when empty", output_format="compact", bboxes=None, image=None, bg_brightness=25) -> io.NodeOutput:
+        if image is not None:                                # boxes are fractions of the edited image
+            height, width = image.shape[1], image.shape[2]
+        boxes = _parse_json_list(elements_data)
+        boxes_seeded = False
+        if not boxes and bboxes:
+            boxes = _seed_boxes(bboxes, width, height, {"type": "change", "desc": ""})
+            boxes_seeded = bool(boxes)
+
+        imported = None
         if import_json and import_json.strip():
             imported = _loads_caption(import_json, "Ideogram46EditPromptBuilderKJ")
             imported = imported.get("instruction_caption", imported) if imported is not None else None
-            if not isinstance(imported, dict) or not any(key in imported for key in caption):
+            if not isinstance(imported, dict) or not any(key in imported for key, _ in _EDIT_LISTS.values()):
                 raise ValueError("import_json is not an Ideogram 4.6 instruction caption")
-            caption["high_level_instruction"] = imported.get("high_level_instruction", "")
-            for key, _ in _EDIT_LISTS:
-                caption[key] = [{k: e[k] for k in ("type", "desc") if k in e} for e in imported.get(key) or [] if isinstance(e, dict)]
-        if high_level_instruction.strip():
-            caption["high_level_instruction"] = high_level_instruction.strip()
-        texts = (content_change_instructions, content_that_stay_the_same, style_change_instructions, style_that_stay_the_same)
-        for (key, default_type), text in zip(_EDIT_LISTS, texts):
-            caption[key] += _edit_entries(text, default_type)
-        return io.NodeOutput(json.dumps({"instruction_caption": caption}, ensure_ascii=False, separators=(",", ":")))
+        used_import = imported is not None and (import_mode == "always" or not boxes)
+        if used_import:
+            high_level_instruction = str(imported.get("high_level_instruction") or "")
+            boxes = _instruction_to_boxes(imported)
+
+        caption = _edit_caption(high_level_instruction, boxes, positions)
+        out = _dumps(caption) if output_format == "pretty" else json.dumps(caption, ensure_ascii=False, separators=(",", ":"))
+
+        shown = [{**b, "palette": [_EDIT_COLORS[_edit_kind(b)]]} for b in boxes if isinstance(b, dict)]   # preview colors by list
+        preview = _render_preview(shown, width, height, _bg_image(image), bg_brightness)
+        ui = {"dims": [width, height]}
+        if boxes_seeded:
+            ui["boxes"] = [json.dumps(boxes)]
+        if used_import:                                       # mirror the import in the editor (only when used)
+            ui["caption"] = [_dumps({"instruction_caption": imported})]
+        return io.NodeOutput(out, preview, _bbox_outputs(boxes, width, height), ui=ui)

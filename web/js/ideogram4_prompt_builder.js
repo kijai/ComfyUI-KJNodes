@@ -446,6 +446,7 @@ app.registerExtension({
       const ed = { node, findW, getW, setW: setWidgetVal, dims };   // editor access handed to the spec
       const FRONT_FIRST = spec.frontFirst !== false;         // index 0 = front (Ideogram) or back (Ming layers)
       const NOUN = spec.noun || "region";
+      const boxColor = (b, dflt) => (b.palette || []).find(Boolean) || spec.boxColor?.(b) || dflt;   // first palette color, else the spec's (e.g. per type)
       // Reference Autogrow group: per-box images (spec.refs, Ming) or one canvas per reference (spec.views).
       const REF_GROUP = spec.refs || spec.views;
       const REF_RE = REF_GROUP ? new RegExp(`^(?:${REF_GROUP}\\.)?ref_(\\d+)$`) : null;
@@ -1487,7 +1488,7 @@ app.registerExtension({
         for (const i of order) {
           const b = node._boxes[i], active = i === aIdx, selected = selSet.has(i) && !b.locked;  // locked never shows as selected
           const pal = (b.palette || []).filter(Boolean);
-          const col = pal.length ? pal[0] : "#8c8c8c";       // box color = first palette color, else neutral grey
+          const col = boxColor(b, "#8c8c8c");                // else neutral grey
           const { x1, y1, x2, y2 } = toPx(b);
           const w = x2 - x1, h = y2 - y1;
           const hovered = (i === node._hoverBox && !b.locked) || selected;  // locked boxes don't hover; selected stay highlighted
@@ -1757,7 +1758,7 @@ app.registerExtension({
         ta.style.top = top + "px";
         ta.style.width = w + "px";
         ta.style.height = h + "px";
-        ta.style.borderColor = (b.palette || []).find(Boolean) || "#46b4e6";  // first palette color, else accent
+        ta.style.borderColor = boxColor(b, "#46b4e6");    // else accent
         stopProp(ta);
         wrap.appendChild(ta);
         inlineTa = ta;
@@ -2044,7 +2045,7 @@ app.registerExtension({
             row._box = b;
             const sw = document.createElement("div");
             sw.className = "kjideo-lsw";
-            sw.style.background = (b.palette || []).find(Boolean) || "#8c8c8c";
+            sw.style.background = boxColor(b, "#8c8c8c");
             const num = document.createElement("span");
             num.className = "kjideo-lnum"; num.textContent = String(i + 1).padStart(2, "0");
             const txt = document.createElement("span");
@@ -2439,8 +2440,10 @@ app.registerExtension({
         return nums.length === 4 ? nums : null;
       }
       // Typed coordinates -> box via the spec's px/out converter (which clamps into the canvas).
+      // Clearing the field un-places the box: exported without a position, like an imported unplaced one.
       function commitCoordEdit(inp, c) {
         const b = node._boxes[node._activeIdx]; if (!b || !inp) return;
+        if (!inp.value.trim()) { b.nobbox = true; commit(); return; }
         const nums = parse4(inp); if (!nums) { updateBboxLabel(); return; }
         Object.assign(b, c.set(nums, ...dims()));
         delete b.nobbox; commit(); fitCanvas();
@@ -2506,7 +2509,7 @@ app.registerExtension({
           panel.appendChild(p);
           return;
         }
-        const col = (b.palette || []).find(Boolean) || "#bbb";
+        const col = boxColor(b, "#bbb");
         const selN = node._selection.size;
         // Build with DOM + style.color (a CSS value) — never innerHTML — since col comes from
         // box data that may be loaded from an untrusted template/import (avoids HTML injection).
