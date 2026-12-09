@@ -462,3 +462,76 @@ Toolbar:
         if used_import:                                       # mirror the import in the editor (only when used)
             ui["caption"] = [_dumps(imported)]
         return io.NodeOutput(dump(caption), preview, _bbox_outputs(boxes, width, height), width, height, ui=ui)
+
+
+_EDIT_LISTS = (("content_change_instructions", "obj"), ("content_that_stay_the_same", "obj"),
+               ("style_change_instructions", "style"), ("style_that_stay_the_same", "style"))
+
+
+def _edit_entries(text, default_type):
+    # One entry per line; a leading "obj:", "text:" or "style:" sets the entry type.
+    entries = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        etype, sep, desc = line.partition(":")
+        if sep and etype.strip() in ("obj", "text", "style"):
+            entries.append({"type": etype.strip(), "desc": desc.strip()})
+        else:
+            entries.append({"type": default_type, "desc": line})
+    return entries
+
+
+class Ideogram46EditPromptBuilderKJ(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        def list_input(name, default_type, tooltip):
+            return io.String.Input(name, multiline=True, default="",
+                                   tooltip=f'{tooltip} One entry per line; start a line with "obj:", "text:" or "style:" to set its type (default {default_type}).')
+        return io.Schema(
+            node_id="Ideogram46EditPromptBuilderKJ",
+            display_name="Ideogram 4.6 Edit Prompt Builder KJ",
+            category="KJNodes/text",
+            search_aliases=["ideogram", "edit", "instruction caption", "prompt builder", "json prompt"],
+            is_experimental=True,
+            description="""
+Builds the instruction caption Ideogram 4.6 is trained on for edits:
+a one-sentence instruction plus what changes and what stays the same,
+for content and for style. Edit captions have no bounding boxes, so
+describe positions in words.
+
+Connect a caption (e.g. the Ideogram 4.6 Magic Prompt output for an
+edit) to import_json to start from it: a non-empty instruction here
+replaces its instruction, and entries here are added to its lists.""",
+            inputs=[
+                io.String.Input("high_level_instruction", multiline=True, default="",
+                                tooltip="The edit in one sentence, e.g. 'Make the car red.'"),
+                list_input("content_change_instructions", "obj", "Content that changes, described as it should be after the edit."),
+                list_input("content_that_stay_the_same", "obj", "Content that must stay as in the reference."),
+                list_input("style_change_instructions", "style", "Style changes."),
+                list_input("style_that_stay_the_same", "style", "Style that must stay as in the reference."),
+                io.String.Input("import_json", default="", optional=True, force_input=True,
+                                tooltip="Optional instruction caption to start from, with or without the instruction_caption wrapper."),
+            ],
+            outputs=[io.String.Output(display_name="prompt")],
+        )
+
+    @classmethod
+    def execute(cls, high_level_instruction, content_change_instructions, content_that_stay_the_same,
+                style_change_instructions, style_that_stay_the_same, import_json="") -> io.NodeOutput:
+        caption = {"high_level_instruction": "", **{key: [] for key, _ in _EDIT_LISTS}}
+        if import_json and import_json.strip():
+            imported = _loads_caption(import_json, "Ideogram46EditPromptBuilderKJ")
+            imported = imported.get("instruction_caption", imported) if imported is not None else None
+            if not isinstance(imported, dict) or not any(key in imported for key in caption):
+                raise ValueError("import_json is not an Ideogram 4.6 instruction caption")
+            caption["high_level_instruction"] = imported.get("high_level_instruction", "")
+            for key, _ in _EDIT_LISTS:
+                caption[key] = [{k: e[k] for k in ("type", "desc") if k in e} for e in imported.get(key) or [] if isinstance(e, dict)]
+        if high_level_instruction.strip():
+            caption["high_level_instruction"] = high_level_instruction.strip()
+        texts = (content_change_instructions, content_that_stay_the_same, style_change_instructions, style_that_stay_the_same)
+        for (key, default_type), text in zip(_EDIT_LISTS, texts):
+            caption[key] += _edit_entries(text, default_type)
+        return io.NodeOutput(json.dumps({"instruction_caption": caption}, ensure_ascii=False, separators=(",", ":")))
