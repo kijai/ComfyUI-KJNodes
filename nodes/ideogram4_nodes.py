@@ -555,11 +555,11 @@ entry; its type picks the list: change / keep (content), change style / keep sty
 Clear a box's bbox field to make it unplaced (an entry without a position, e.g.
 "everything else stays the same").
 
-'positions' sets how placed boxes reach the caption: 'words' (default) appends where
-the box is ("in the top left of the image"), as the model was trained (edit captions
-have no coordinates); 'bbox' adds a 0-1000 [ymin, xmin, ymax, xmax] bbox (untrained);
-'none' drops the position. Templates and Copy save the output, so in 'words' or 'none'
-mode the boxes come back unplaced.
+'positions' sets how placed boxes reach the caption: 'bbox' (default) adds a 0-1000
+[ymin, xmin, ymax, xmax] bbox to the entry, e.g. one box per "Move 'B' to this region.";
+'words' appends where the box is ("in the top left of the image") instead; 'none' drops
+the position. Templates and Copy save the output, so in 'words' or 'none' mode the
+boxes come back unplaced.
 
 Canvas controls are the same as in the Ideogram 4 builder; right-click lists the boxes.""",
             inputs=[
@@ -569,10 +569,10 @@ Canvas controls are the same as in the Ideogram 4 builder; right-click lists the
                              tooltip="Canvas aspect height; follows the connected image."),
                 io.String.Input("high_level_instruction", multiline=True, default="",
                                 tooltip="The edit in one sentence, e.g. 'Make the car red.'"),
-                io.Combo.Input("positions", options=["words", "bbox", "none"], default="words",
-                               tooltip="How placed boxes are positioned in the caption: 'words' appends where the box "
-                                       "is to its description (trained), 'bbox' adds a 0-1000 [ymin, xmin, ymax, xmax] "
-                                       "bbox (not trained for edits), 'none' omits it."),
+                io.Combo.Input("positions", options=["bbox", "words", "none"], default="bbox",
+                               tooltip="How placed boxes are positioned in the caption: 'bbox' adds a 0-1000 "
+                                       "[ymin, xmin, ymax, xmax] bbox, 'words' appends where the box is to its "
+                                       "description, 'none' omits it."),
                 io.Image.Input("image", optional=True,
                                tooltip="The image being edited, shown as the editor background (and behind the preview)."),
                 io.String.Input("import_json", default="", optional=True, force_input=True,
@@ -634,3 +634,110 @@ Canvas controls are the same as in the Ideogram 4 builder; right-click lists the
         if used_import:                                       # mirror the import in the editor (only when used)
             ui["caption"] = [_dumps({"instruction_caption": imported})]
         return io.NodeOutput(out, preview, _bbox_outputs(boxes, width, height), ui=ui)
+
+
+# Ideogram 4 / 4.6 per-token prompt weighting, same mechanism as Krea2 and MOSS-Image. The DiT packs [text, references, image]
+# with the text first, so a conditioning index is also its sequence position; 4.6 references only trim the text's trailing
+# assistant tokens. The layer loop has no replace hook, so each attention.forward is wrapped to pass a per-call override.
+def _ideogram4_weight_wrapper(pairs, text_len, name):
+    from .model_optimization_nodes import _moss_weight_rows
+    v_pos, v_fac = [p for p, vf, _ in pairs if vf != 1.0], [vf for _, vf, _ in pairs if vf != 1.0]
+    k_pos, k_bias = [p for p, _, kb in pairs if kb != 0.0], [kb for _, _, kb in pairs if kb != 0.0]
+    warned = set()
+    def warn_once(key, msg):
+        if key not in warned:
+            warned.add(key)
+            logging.warning(f"{name}: {msg}")
+    def wrapper(executor, x, timesteps, context=None, attention_mask=None, transformer_options={}, **kwargs):
+        weights = None
+        if context is not None:    # the image-only uncond pass has no text
+            B = x.shape[0]
+            rows = _moss_weight_rows(transformer_options, B)
+            if context.shape[1] != text_len:
+                warn_once("len", f"conditioning length {context.shape[1]} is not this node's {text_len}; weighting skipped "
+                                 "(wire this node's conditioning output to the sampler)")
+            elif rows is None:
+                warn_once("rows", "cond_or_uncond missing or uneven; cannot tell positive from negative, weighting skipped")
+            elif rows:
+                dev, dtype = x.device, x.dtype
+                rows_t = torch.tensor(rows, device=dev)[:, None]
+                v_idx = torch.tensor(v_pos, device=dev) if v_pos else None
+                v_fac_t = torch.tensor(v_fac, device=dev, dtype=dtype)[:, None, None] if v_pos else None
+                bias = None
+                if k_pos:
+                    bias = torch.zeros(B, 1, 1, text_len, device=dev, dtype=dtype)
+                    bias[rows_t, 0, 0, torch.tensor(k_pos, device=dev)] = torch.tensor(k_bias, device=dev, dtype=dtype)
+                weights = (rows_t, v_idx, v_fac_t, bias)
+        transformer_options["ideogram4_token_weights"] = weights
+        return executor(x, timesteps, context, attention_mask, transformer_options, **kwargs)
+    return wrapper
+
+def _ideogram4_attn_override(weights, comfy_attention, prev):
+    rows, v_idx, v_fac, bias = weights
+    def override(func, q, k, v, heads, mask=None, **kwargs):
+        # (B, heads, L, head_dim); v is this call's own tensor
+        if v_idx is not None:
+            v[rows, :, v_idx] = v[rows, :, v_idx] * v_fac.to(v.dtype)
+        if bias is not None:
+            m = torch.nn.functional.pad(bias, (0, k.shape[-2] - bias.shape[-1])).to(q.dtype)    # references and image keys get 0
+            mask = m if mask is None else mask + m
+        if prev is not None:
+            return prev(func, q, k, v, heads, mask=mask, **kwargs)
+        attention = comfy_attention.function if comfy_attention is not None else None    # keep the layer's own backend
+        return (attention or func)(q, k, v, heads, mask=mask, **kwargs)
+    return override
+
+def _ideogram4_attn_forward(prev_forward, comfy_attention):
+    def forward(x, attn_mask, freqs_cis, transformer_options={}):
+        weights = transformer_options.get("ideogram4_token_weights")
+        if weights is not None:
+            transformer_options = {**transformer_options, "optimized_attention_override": _ideogram4_attn_override(
+                weights, comfy_attention, transformer_options.get("optimized_attention_override"))}
+        return prev_forward(x, attn_mask, freqs_cis, transformer_options=transformer_options)
+    return forward
+
+
+class Ideogram4PromptWeight(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="Ideogram4PromptWeight",
+            display_name="Ideogram 4 Prompt Weight",
+            category="KJNodes/experimental",
+            is_experimental=True,
+            description="Per-token prompt weighting for Ideogram 4 and 4.6 via attention value scaling, same approach as Krea2 Prompt Weight. "
+                        "(word:-1) removes a concept, (word:1.5) emphasizes it. [cat|fox] blends one prompt per option. Wire both outputs "
+                        "to the sampler; 4.6 reference latents can be added to the conditioning as usual.",
+            inputs=[
+                io.Clip.Input("clip"),
+                io.Model.Input("model"),
+                io.String.Input("text", multiline=True, default="",
+                                tooltip="Prompt with per-token weights in parentheses, e.g. (word:-1) removes/represses a concept, (word:2) "
+                                        "emphasizes it, plain text = 1.0. weight<1 scales the token's attention VALUE (subtracts/removes at <0); "
+                                        "weight>1 boosts how much the image ATTENDS to the token. [cat|fox:-1] blends one prompt per option, the "
+                                        "number is that option's attention bias. Only positive conds are weighted, negative prompts pass through untouched."),
+                io.Float.Input("strength", default=1.0, min=0.0, max=4.0, step=0.05,
+                               tooltip="Global multiplier on the weighting effect. Effect compounds over all 34 layers; lower if results break up."),
+            ],
+            outputs=[io.Model.Output(display_name="model"), io.Conditioning.Output(display_name="conditioning")],
+        )
+
+    @classmethod
+    def execute(cls, clip, model, text, strength) -> io.NodeOutput:
+        from .model_optimization_nodes import _blend_token_weights, _QWEN_IM_START, _QWEN_USER, _QWEN_NL, _QWEN_IM_END
+        import comfy.patcher_extension
+        cond, pairs = _blend_token_weights(clip, text, strength, (_QWEN_IM_START, _QWEN_USER, _QWEN_NL, _QWEN_IM_END), "Ideogram4PromptWeight")
+        if not pairs:
+            return io.NodeOutput(model, cond)
+
+        diffusion_model = model.get_model_object("diffusion_model")
+        if not type(diffusion_model).__name__.startswith("Ideogram4"):
+            raise ValueError("Ideogram4PromptWeight: model is not an Ideogram 4 diffusion model")
+
+        model_clone = model.clone()
+        model_clone.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, "Ideogram4PromptWeight",
+                                         _ideogram4_weight_wrapper(pairs, cond[0][0].shape[1], "Ideogram4PromptWeight"))
+        for idx, layer in enumerate(diffusion_model.layers):
+            key = f"diffusion_model.layers.{idx}.attention.forward"
+            model_clone.add_object_patch(key, _ideogram4_attn_forward(model_clone.get_model_object(key), getattr(layer.attention, "comfy_attention", None)))
+        return io.NodeOutput(model_clone, cond)

@@ -83,7 +83,7 @@ from .nodes.nodes_looping import LOOP_NODES
 from .nodes.hdr_preview_node import HDRPreviewKJ
 from .nodes.preview_override_node import ModelPreviewOverrideKJ, GetPreviewOverrideFramesKJ
 from .nodes.context_windows_visualizer import ContextWindowsVisualizerKJ
-from .nodes.ideogram4_nodes import Ideogram4PromptBuilderKJ, Ideogram46EditPromptBuilderKJ
+from .nodes.ideogram4_nodes import Ideogram4PromptBuilderKJ, Ideogram46EditPromptBuilderKJ, Ideogram4PromptWeight
 from .nodes.flux3_nodes import Flux3PromptBuilderKJ, Flux3BoxReconcileKJ
 from .nodes.moss_image_nodes import MossImagePromptBuilderKJ
 from .nodes.ming_image_nodes import MingImagePromptBuilderKJ
@@ -312,6 +312,7 @@ NODE_CONFIG = {
     "WanVideoNAG": {"class": WanVideoNAG, "name": "WanVideoNAG"},
     "Krea2PromptWeight": {"class": Krea2PromptWeight, "name": "Krea2 Prompt Weight"},
     "MossImagePromptWeight": {"class": MossImagePromptWeight, "name": "MOSS-Image Prompt Weight"},
+    "Ideogram4PromptWeight": {"class": Ideogram4PromptWeight, "name": "Ideogram 4 Prompt Weight"},
     "GGUFLoaderKJ": {"class": GGUFLoaderKJ, "name": "GGUF Loader KJ"},
     "LatentInpaintTTM": {"class": LatentInpaintTTM, "name": "Latent Inpaint TTM"},
     "NABLA_AttentionKJ": {"class": NABLA_AttentionKJ, "name": "NABLA Attention KJ"},
