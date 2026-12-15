@@ -412,14 +412,14 @@ def _svd_extract(weight_2d, lora_rank, dynamic_method, dynamic_param, device, sc
 
 
 def extract_conv(weight, lora_rank, dynamic_method, dynamic_param, device, scale=1):
-    out_size, in_size, kernel_size, _ = weight.size()
+    out_size, in_size, kH, kW = weight.size()
 
     U, Vh, param_dict = _svd_extract(
         weight.reshape(out_size, -1), lora_rank, dynamic_method, dynamic_param, device, scale
     )
     lora_rank = param_dict["new_rank"]
 
-    param_dict["lora_down"] = Vh.reshape(lora_rank, in_size, kernel_size, kernel_size).cpu()
+    param_dict["lora_down"] = Vh.reshape(lora_rank, in_size, kH, kW).cpu()
     param_dict["lora_up"] = U.reshape(out_size, lora_rank, 1, 1).cpu()
     del U, Vh, weight
     return param_dict
@@ -472,15 +472,15 @@ def extract_linear_factored(lora_down, lora_up, lora_rank, dynamic_method, dynam
 
 
 def merge_conv(lora_down, lora_up, device):
-    in_rank, in_size, kernel_size, k_ = lora_down.shape
+    in_rank, in_size, kH, kW = lora_down.shape
     out_size, out_rank, _, _ = lora_up.shape
-    assert in_rank == out_rank and kernel_size == k_, f"rank {in_rank} {out_rank} or kernel {kernel_size} {k_} mismatch"
+    assert in_rank == out_rank, f"rank {in_rank} {out_rank} mismatch"
 
     lora_down = lora_down.to(device)
     lora_up = lora_up.to(device)
 
     merged = lora_up.reshape(out_size, -1) @ lora_down.reshape(in_rank, -1)
-    weight = merged.reshape(out_size, in_size, kernel_size, kernel_size)
+    weight = merged.reshape(out_size, in_size, kH, kW)
     del lora_up, lora_down
     return weight
 
@@ -641,9 +641,9 @@ def resize_lora_model(lora_sd, new_rank, save_dtype, device, dynamic_method, dyn
 
             # Skip if merged weight would be too large (>100k elements in any dimension)
             if conv2d:
-                in_rank, in_size, kernel_size, _ = lora_down_weight.shape
+                in_rank, in_size, kH, kW = lora_down_weight.shape
                 out_size, out_rank, _, _ = lora_up_weight.shape
-                merged_size = out_size * in_size * kernel_size * kernel_size
+                merged_size = out_size * in_size * kH * kW
             elif conv3d:
                 in_rank, in_size, kD, kH, kW = lora_down_weight.shape
                 out_size, out_rank, _, _, _ = lora_up_weight.shape
