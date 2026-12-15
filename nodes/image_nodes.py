@@ -2271,12 +2271,7 @@ Inserts a latent at the specified index into the original latent batch.
         samples_destination = destination["samples"]
         samples_source = source["samples"].to(samples_destination)
         
-        if len(samples_source.shape) == 4:
-            B, C, H, W = samples_source.shape
-            num_latents = B
-        elif len(samples_source.shape) == 5:
-            B, C, T, H, W = samples_source.shape
-            num_latents = T
+        num_latents = samples_destination.shape[2] if samples_destination.ndim == 5 else samples_destination.shape[0]
         
         if index >= num_latents or index < 0:
             raise ValueError(f"Index {index} out of bounds for tensor with {num_latents} latents")
