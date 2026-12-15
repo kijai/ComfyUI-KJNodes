@@ -4,8 +4,27 @@ const { app } = window.comfyAPI.app;
 
 createEditorStylesheet('kj-pointseditor-stylesheet', 'points-editor');
 
+const POINT_SIZE_SETTING = 'KJNodes.pointsEditor.pointSize';
+const pointSizeScale = () => app.ui.settings.getSettingValue(POINT_SIZE_SETTING) ?? 1;
+
 app.registerExtension({
   name: 'KJNodes.PointEditor',
+  settings: [
+    {
+      id: POINT_SIZE_SETTING,
+      name: "Point size",
+      category: ["KJNodes", "Points Editor", "Point size"],
+      tooltip: "Scale of the point circles in the Points Editor. The grab area never gets smaller than at 1.",
+      type: "slider",
+      defaultValue: 1,
+      attrs: { min: 0.25, max: 2, step: 0.05 },
+      onChange: () => {
+        for (const node of (app.canvas?.graph || app.graph)?._nodes ?? []) {
+          if (node.type === 'PointsEditor') node.editor?.render();
+        }
+      },
+    },
+  ],
 
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData?.name === 'PointsEditor') {
@@ -115,7 +134,7 @@ class PointsEditor extends BaseEditorCanvas {
 
   findPointAt(x, y, pointsArray) {
     // Convert pixel radius to coord space
-    const r = this.pointRadius / Math.min(this.scaleX, this.scaleY);
+    const r = this.pointRadius * Math.max(1, pointSizeScale()) / Math.min(this.scaleX, this.scaleY);
     for (let i = pointsArray.length - 1; i >= 0; i--) {
       const p = pointsArray[i];
       const dx = p.x - x, dy = p.y - y;
@@ -310,7 +329,7 @@ class PointsEditor extends BaseEditorCanvas {
   }
 
   _drawPoints(ctx, points, color, selectedColor, type) {
-    const r = this.pointRadius;
+    const r = this.pointRadius * pointSizeScale();
 
     for (let i = 0; i < points.length; i++) {
       const p = points[i];
