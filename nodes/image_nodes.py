@@ -14,6 +14,7 @@ import importlib
 import hashlib
 import pathlib
 import logging
+import weakref
 from io import BytesIO
 
 try:
@@ -1092,6 +1093,9 @@ with repeats 2 becomes batch of 10 images: 0, 0, 1, 1, 2, 2, 3, 3, 4, 4
 
         return (repeated_images, mask)
 
+_COMPILED_UPSCALE_MODELS = weakref.WeakKeyDictionary()
+
+
 class ImageUpscaleWithModelBatched:
     @classmethod
     def INPUT_TYPES(s):
@@ -1103,6 +1107,8 @@ class ImageUpscaleWithModelBatched:
                     "downscale_ratio": ("FLOAT", {"default": 1.0, "min": 0.01, "max": 1.0, "step": 0.01}),
                     "downscale_method": (["nearest-exact", "bilinear", "area", "bicubic", "lanczos"], {"default": "lanczos"}),
                     "precision": (["float32", "float16", "bfloat16"], {"default": "float32"}),
+                    "channels_last": ("BOOLEAN", {"default": False, "tooltip": "Use NHWC (channels_last) memory format + cuDNN benchmark for faster conv2d upscaling on FP16/BF16."}),
+                    "compile": ("BOOLEAN", {"default": False, "tooltip": "Compile the upscale model with torch.compile and pad the remainder batch to per_batch to avoid tail recompilation."}),
                 }}
     RETURN_TYPES = ("IMAGE",)
     FUNCTION = "upscale"
@@ -1112,23 +1118,53 @@ Same as ComfyUI native model upscaling node,
 but allows setting sub-batches for reduced VRAM usage.
 Optionally downscale the result with a ratio.
 """
-    def upscale(self, upscale_model, images, per_batch, downscale_ratio=1.0, downscale_method="lanczos", precision="float32"):
+    def upscale(self, upscale_model, images, per_batch, downscale_ratio=1.0, downscale_method="lanczos", precision="float32", channels_last=False, compile=False):
         dtype = torch.float16 if precision == "float16" else torch.bfloat16 if precision == "bfloat16" else torch.float32
         device = model_management.get_torch_device()
         upscale_model.to(device, dtype=dtype)
-        in_img = images.movedim(-1,-3).to(dtype)
+
+        inner_model = getattr(upscale_model, "model", None)
+        use_nhwc = bool(channels_last and inner_model is not None and device.type == "cuda")
+        if use_nhwc:
+            torch.backends.cudnn.benchmark = True
+            inner_model.to(memory_format=torch.channels_last)
+
+        runner = upscale_model
+        use_compile = bool(compile and inner_model is not None and device.type == "cuda")
+        if use_compile:
+            compiled = _COMPILED_UPSCALE_MODELS.get(inner_model)
+            if compiled is None:
+                try:
+                    compiled = torch.compile(inner_model, mode="default")
+                    _COMPILED_UPSCALE_MODELS[inner_model] = compiled
+                except Exception as exc:
+                    logging.warning(f"ImageUpscaleWithModelBatched: torch.compile unavailable ({exc}); falling back to eager.")
+                    use_compile = False
+            if use_compile:
+                runner = compiled
+
+        in_img = images.movedim(-1, -3).to(dtype)
 
         steps = in_img.shape[0]
         pbar = ProgressBar(steps)
         t = []
 
-        for start_idx in range(0, in_img.shape[0], per_batch):
-            sub_images = upscale_model(in_img[start_idx:start_idx+per_batch].to(device))
-            t.append(sub_images.cpu())
-            # Calculate the number of images processed in this batch
-            batch_count = sub_images.shape[0]
-            # Update the progress bar by the number of images processed in this batch
-            pbar.update(batch_count)
+        with torch.inference_mode():
+            for start_idx in range(0, in_img.shape[0], per_batch):
+                chunk = in_img[start_idx:start_idx+per_batch]
+                cur_n = chunk.shape[0]
+                pad_n = (per_batch - cur_n) if (use_compile and cur_n < per_batch and steps >= per_batch) else 0
+                if pad_n > 0:
+                    chunk = torch.cat([chunk, chunk[-1:].expand(pad_n, -1, -1, -1)], dim=0)
+                if use_nhwc:
+                    chunk = chunk.to(device=device, memory_format=torch.channels_last)
+                else:
+                    chunk = chunk.to(device)
+                sub_images = runner(chunk)
+                if pad_n > 0:
+                    sub_images = sub_images[:cur_n]
+                t.append(sub_images.cpu())
+                pbar.update(cur_n)
         upscale_model.cpu()
 
         t = torch.cat(t, dim=0).permute(0, 2, 3, 1).cpu().float()
