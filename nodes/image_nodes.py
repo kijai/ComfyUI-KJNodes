@@ -1639,7 +1639,7 @@ class CrossFadeImagesMulti:
                  "inputcount": ("INT", {"default": 2, "min": 2, "max": 1000, "step": 1}),
                  "image_1": ("IMAGE",),
                  "interpolation": (["linear", "ease_in", "ease_out", "ease_in_out", "bounce", "elastic", "glitchy", "exponential_ease_out"],),
-                 "transitioning_frames": ("INT", {"default": 1,"min": 0, "max": 4096, "step": 1}),
+                 "transitioning_frames": ("INT", {"default": 2,"min": 2, "max": 4096, "step": 1}),
         },
         "optional": {
             "image_2": ("IMAGE",),
@@ -1833,7 +1833,7 @@ Creates transitions between images in a batch.
                  "images": ("IMAGE",),
                  "interpolation": (["linear", "ease_in", "ease_out", "ease_in_out", "bounce", "elastic", "glitchy", "exponential_ease_out"],),
                  "transition_type": (["horizontal slide", "vertical slide", "box", "circle", "horizontal door", "vertical door", "fade"],),
-                 "transitioning_frames": ("INT", {"default": 1,"min": 0, "max": 4096, "step": 1}),
+                 "transitioning_frames": ("INT", {"default": 2,"min": 2, "max": 4096, "step": 1}),
                  "blur_radius": ("FLOAT", {"default": 0.0,"min": 0.0, "max": 100.0, "step": 0.1}),
                  "reverse": ("BOOLEAN", {"default": False}),
                  "device": (["CPU", "GPU"], {"default": "CPU"}),
